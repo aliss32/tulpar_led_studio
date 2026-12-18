@@ -74,6 +74,43 @@ struct BitmapInfo {
     colors: [u32; 1],
 }
 
+#[repr(C)]
+struct ProcessPowerThrottlingState {
+    version: u32,
+    control_mask: u32,
+    state_mask: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputDevice {
+    usage_page: u16,
+    usage: u16,
+    flags: u32,
+    hwnd_target: *mut c_void,
+}
+#[repr(C)]
+struct RawInputHeader {
+    dw_type: u32,
+    dw_size: u32,
+    h_device: *mut c_void,
+    w_param: usize,
+}
+#[repr(C)]
+struct RawKeyboard {
+    make_code: u16,
+    flags: u16,
+    reserved: u16,
+    vkey: u16,
+    message: u32,
+    extra_information: u32,
+}
+#[repr(C)]
+struct RawInputKb {
+    header: RawInputHeader,
+    keyboard: RawKeyboard,
+    _pad: [u8; 24],
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
@@ -84,15 +121,45 @@ extern "system" {
     fn GetSystemPowerStatus(buf: *mut PowerStatus) -> i32;
     fn GetTickCount() -> u32;
     fn GetLocalTime(st: *mut SystemTime);
+    fn CreateEventW(sec: *mut c_void, manual_reset: i32, initial_state: i32, name: *const u16) -> *mut c_void;
+    fn OpenEventW(access: u32, inherit: i32, name: *const u16) -> *mut c_void;
+    fn CloseHandle(h: *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetPriorityClass(proc: *mut c_void, class: u32) -> i32;
+    fn SetProcessAffinityMask(proc: *mut c_void, mask: usize) -> i32;
+    #[cfg(test)]
+    fn GetProcessAffinityMask(proc: *mut c_void, proc_mask: *mut usize, sys_mask: *mut usize) -> i32;
+    fn SetProcessDefaultCpuSets(proc: *mut c_void, ids: *const u32, count: u32) -> i32;
+    fn GetSystemCpuSetInformation(
+        info: *mut c_void,
+        buf_len: u32,
+        ret_len: *mut u32,
+        proc: *mut c_void,
+        flags: u32,
+    ) -> i32;
+    fn SetProcessInformation(
+        proc: *mut c_void,
+        info_class: u32,
+        info: *const c_void,
+        info_size: u32,
+    ) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
-    fn GetAsyncKeyState(vk: i32) -> i16;
     fn GetKeyState(vk: i32) -> i16;
     fn GetLastInputInfo(p: *mut LastInputInfo) -> i32;
     fn GetSystemMetrics(i: i32) -> i32;
     fn GetDC(hwnd: *mut c_void) -> *mut c_void;
     fn ReleaseDC(hwnd: *mut c_void, dc: *mut c_void) -> i32;
+    fn RegisterRawInputDevices(devs: *const RawInputDevice, num: u32, size: u32) -> i32;
+    fn GetRegisteredRawInputDevices(devs: *mut RawInputDevice, num: *mut u32, size: u32) -> u32;
+    fn GetRawInputData(
+        hraw: *mut c_void,
+        cmd: u32,
+        data: *mut c_void,
+        size: *mut u32,
+        header_size: u32,
+    ) -> u32;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -137,6 +204,141 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+// ============================================================================
+//  Verimlilik Cekirdegi (E-Core) Sabitleme & Windows 11 EcoQoS (Dusuk GHz)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct EfficiencyInfo {
+    e_core_count: usize,
+    #[allow(dead_code)]
+    e_core_mask: usize,
+    eco_qos_ok: bool,
+}
+
+impl EfficiencyInfo {
+    fn label(&self) -> String {
+        if self.e_core_count > 0 && self.eco_qos_ok {
+            format!("Eco · {} E-Core", self.e_core_count)
+        } else if self.e_core_count > 0 {
+            format!("{} E-Core", self.e_core_count)
+        } else if self.eco_qos_ok {
+            "EcoQoS".to_string()
+        } else {
+            "Düşük öncelik".to_string()
+        }
+    }
+}
+
+/// GetSystemCpuSetInformation tamponundan en dusuk EfficiencyClass'a sahip E-Core'lari ayiklar.
+/// Hibrit olmayan islemcilerde (tum cekirdekler ayni sinif) bos doner.
+fn extract_e_cores(buf: &[u8]) -> (Vec<u32>, usize) {
+    let mut entries: Vec<(u32, u16, u8, u8)> = Vec::new();
+    let mut off = 0usize;
+    while off + 20 <= buf.len() {
+        let size = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if size < 20 || off + size > buf.len() {
+            break;
+        }
+        let rec_type = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]);
+        if rec_type == 0 {
+            let id = u32::from_le_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
+            let group = u16::from_le_bytes([buf[off + 12], buf[off + 13]]);
+            let lp = buf[off + 14];
+            let eff_class = buf[off + 18];
+            entries.push((id, group, lp, eff_class));
+        }
+        off += size;
+    }
+    if entries.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let min_eff = entries.iter().map(|e| e.3).min().unwrap_or(0);
+    let max_eff = entries.iter().map(|e| e.3).max().unwrap_or(0);
+    if max_eff <= min_eff {
+        return (Vec::new(), 0);
+    }
+    let mut ids = Vec::new();
+    let mut mask = 0usize;
+    for &(id, group, lp, eff) in &entries {
+        if eff == min_eff {
+            ids.push(id);
+            if group == 0 && (lp as usize) < (usize::BITS as usize) {
+                mask |= 1usize << (lp as usize);
+            }
+        }
+    }
+    (ids, mask)
+}
+
+/// Sureci yalnizca verimlilik (E) cekirdeklerine sabitler ve Windows 11 EcoQoS (dusuk GHz,
+/// Turbo Boost engeli, 1 ms zamanlayici istisnasi) + BELOW_NORMAL oncelik uygular.
+fn apply_efficiency_mode() -> EfficiencyInfo {
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const EXECUTION_SPEED: u32 = 0x1;
+    const IGNORE_TIMER_RESOLUTION: u32 = 0x4;
+    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+
+    unsafe {
+        let proc = GetCurrentProcess();
+
+        // 1) Dinamik E-Core tespiti ve kesin cekirdek sabitleme
+        let mut ret_len = 0u32;
+        GetSystemCpuSetInformation(null_mut(), 0, &mut ret_len, proc, 0);
+        let mut e_core_count = 0usize;
+        let mut e_core_mask = 0usize;
+        if ret_len >= 20 && ret_len < 1024 * 1024 {
+            let mut buf = vec![0u8; ret_len as usize];
+            if GetSystemCpuSetInformation(buf.as_mut_ptr() as *mut c_void, ret_len, &mut ret_len, proc, 0) != 0 {
+                let (ids, mask) = extract_e_cores(&buf[..ret_len as usize]);
+                if !ids.is_empty() {
+                    let _ = SetProcessDefaultCpuSets(proc, ids.as_ptr(), ids.len() as u32);
+                    if mask != 0 && SetProcessAffinityMask(proc, mask) != 0 {
+                        e_core_count = ids.len();
+                        e_core_mask = mask;
+                    }
+                }
+            }
+        }
+
+        // 2) Windows 11 EcoQoS (Verimlilik Modu — dusuk frekans/voltaj, Turbo Boost acmaz)
+        let state = ProcessPowerThrottlingState {
+            version: 1,
+            control_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+            state_mask: EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION,
+        };
+        let mut eco_ok = SetProcessInformation(
+            proc,
+            PROCESS_POWER_THROTTLING,
+            &state as *const _ as *const c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        ) != 0;
+        if !eco_ok {
+            // Eski Windows 10 derlemeleri IGNORE_TIMER_RESOLUTION bilmeyebilir; sadece EXECUTION_SPEED dene
+            let fallback = ProcessPowerThrottlingState {
+                version: 1,
+                control_mask: EXECUTION_SPEED,
+                state_mask: EXECUTION_SPEED,
+            };
+            eco_ok = SetProcessInformation(
+                proc,
+                PROCESS_POWER_THROTTLING,
+                &fallback as *const _ as *const c_void,
+                std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+            ) != 0;
+        }
+
+        // 3) Dusuk oncelik sinifi (oyun ve on plan uygulamalara aninda yol verir)
+        let _ = SetPriorityClass(proc, BELOW_NORMAL_PRIORITY_CLASS);
+
+        EfficiencyInfo {
+            e_core_count,
+            e_core_mask,
+            eco_qos_ok: eco_ok,
+        }
+    }
 }
 
 // ============================================================================
@@ -589,7 +791,11 @@ impl Settings {
     }
 
     fn load() -> Settings {
-        match settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Settings::load_from_path(settings_path().as_deref())
+    }
+
+    fn load_from_path(path: Option<&std::path::Path>) -> Settings {
+        match path.and_then(|p| std::fs::read_to_string(p).ok()) {
             Some(t) => Settings::from_text(&t),
             None => Settings::default(),
         }
@@ -1046,10 +1252,11 @@ struct Sensors {
     screen_gamma: AtomicU32,
     max_fps: AtomicU32,
     tray_toggle_nonce: AtomicU32,
+    main_visible: AtomicBool,
 }
 
 impl Sensors {
-    fn new() -> Sensors {
+    fn new(start_visible: bool) -> Sensors {
         Sensors {
             epoch: Instant::now(),
             gpu_temp: AtomicI32::new(-1),
@@ -1073,6 +1280,7 @@ impl Sensors {
             screen_gamma: AtomicU32::new(f2u(1.0)),
             max_fps: AtomicU32::new(30),
             tray_toggle_nonce: AtomicU32::new(0),
+            main_visible: AtomicBool::new(start_visible),
         }
     }
 }
@@ -1124,7 +1332,7 @@ fn spawn_sensor_threads(sens: Arc<Sensors>) {
             s1.gpu_temp.store(v, Ordering::Relaxed);
             std::thread::sleep(Duration::from_millis(2000));
         } else {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(2000));
         }
     });
 
@@ -1146,7 +1354,7 @@ fn spawn_sensor_threads(sens: Arc<Sensors>) {
             }
             std::thread::sleep(Duration::from_millis(2500));
         } else {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(2000));
         }
     });
 
@@ -1968,7 +2176,7 @@ fn spawn_overlay_thread(sens: Arc<Sensors>, quit: Arc<AtomicBool>) -> std::threa
                         let _ = ShowWindow(hwnd, SW_HIDE);
                         shown = false;
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             }
 
@@ -1982,8 +2190,93 @@ fn spawn_overlay_thread(sens: Arc<Sensors>, quit: Arc<AtomicBool>) -> std::threa
 // ============================================================================
 
 const WM_TRAY_ICON: u32 = 0x8000 + 1; // WM_APP + 1
+const WM_INPUT_MSG: u32 = 0x00FF;
 static TRAY_CMD: AtomicU32 = AtomicU32::new(0);
 static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+static TRAY_KEY_EVENTS: AtomicU32 = AtomicU32::new(0);
+static RAW_LAST_INPUT_TICK: AtomicU32 = AtomicU32::new(0);
+static RAW_KEY_DOWN: [AtomicBool; 256] = {
+    const FALSE: AtomicBool = AtomicBool::new(false);
+    [FALSE; 256]
+};
+
+fn clear_raw_key_down() {
+    for slot in &RAW_KEY_DOWN {
+        slot.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Surecin klavye Raw Input (0x01/0x06) kaydinin RIDEV_INPUTSINK ile hala bizim tray_hwnd'ye
+/// ait olup olmadigini kontrol eder. (winit EventLoop::new bu kaydi kendi penceresiyle ezer.)
+fn is_keyboard_raw_input_ours(tray_hwnd: *mut c_void) -> bool {
+    const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
+    const HID_USAGE_GENERIC_KEYBOARD: u16 = 0x06;
+    const RIDEV_INPUTSINK: u32 = 0x0000_0100;
+    let dev_sz = std::mem::size_of::<RawInputDevice>() as u32;
+    unsafe {
+        let mut stack_buf = [RawInputDevice {
+            usage_page: 0,
+            usage: 0,
+            flags: 0,
+            hwnd_target: null_mut(),
+        }; 16];
+        let mut count = stack_buf.len() as u32;
+        let got = GetRegisteredRawInputDevices(stack_buf.as_mut_ptr(), &mut count, dev_sz);
+        if got != u32::MAX {
+            let n = (got as usize).min(stack_buf.len());
+            return stack_buf[..n].iter().any(|d| {
+                d.usage_page == HID_USAGE_PAGE_GENERIC
+                    && d.usage == HID_USAGE_GENERIC_KEYBOARD
+                    && d.hwnd_target == tray_hwnd
+                    && (d.flags & RIDEV_INPUTSINK) != 0
+            });
+        }
+        if count == 0 || count > 256 {
+            return false;
+        }
+        let mut heap_buf = vec![
+            RawInputDevice {
+                usage_page: 0,
+                usage: 0,
+                flags: 0,
+                hwnd_target: null_mut(),
+            };
+            count as usize
+        ];
+        let got2 = GetRegisteredRawInputDevices(heap_buf.as_mut_ptr(), &mut count, dev_sz);
+        if got2 == u32::MAX {
+            return false;
+        }
+        let n = (got2 as usize).min(heap_buf.len());
+        heap_buf[..n].iter().any(|d| {
+            d.usage_page == HID_USAGE_PAGE_GENERIC
+                && d.usage == HID_USAGE_GENERIC_KEYBOARD
+                && d.hwnd_target == tray_hwnd
+                && (d.flags & RIDEV_INPUTSINK) != 0
+        })
+    }
+}
+
+/// Klavye Raw Input kaydi baska pencereye (orn. winit) kaydiysa veya silindiyse
+/// yalnizca klavyeyi (0x01/0x06) RIDEV_INPUTSINK ile tray_hwnd'ye geri alir (fareye dokunmaz).
+fn ensure_keyboard_raw_input(tray_hwnd: *mut c_void) -> bool {
+    if is_keyboard_raw_input_ours(tray_hwnd) {
+        return true;
+    }
+    let rid = RawInputDevice {
+        usage_page: 0x01,   // HID_USAGE_PAGE_GENERIC
+        usage: 0x06,        // HID_USAGE_GENERIC_KEYBOARD
+        flags: 0x0000_0100, // RIDEV_INPUTSINK
+        hwnd_target: tray_hwnd,
+    };
+    let ok = unsafe {
+        RegisterRawInputDevices(&rid, 1, std::mem::size_of::<RawInputDevice>() as u32) != 0
+    };
+    if ok {
+        clear_raw_key_down();
+    }
+    ok
+}
 
 fn create_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
     use windows::Win32::Foundation::TRUE;
@@ -2079,14 +2372,45 @@ fn find_main_window(target_pid: u32) -> Option<windows::Win32::Foundation::HWND>
     s.found
 }
 
+fn find_any_main_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW};
+
+    struct Search {
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut Search);
+        let mut buf = [0u16; 128];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&buf[..len as usize]);
+            if title == "Tulpar LED Studio" {
+                st.found = Some(hwnd);
+                return BOOL(0);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut s = Search { found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.found
+}
+
 fn spawn_tray_thread(
     shared: Arc<Mutex<Settings>>,
     sens: Arc<Sensors>,
     quit: Arc<AtomicBool>,
+    start_in_tray: bool,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         use windows::core::PCWSTR;
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows::Win32::System::Threading::GetCurrentProcessId;
         use windows::Win32::UI::Shell::{
@@ -2095,13 +2419,13 @@ fn spawn_tray_thread(
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-            DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, IsIconic, IsWindow,
-            IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW, RegisterClassW,
-            RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow,
+            DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IsIconic,
+            IsWindow, IsWindowVisible, KillTimer, LoadIconW, PostMessageW, RegisterClassW,
+            RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, SetTimer, ShowWindow,
             TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
-            MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
-            TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
-            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+            MSG, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+            WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+            WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_POPUP,
         };
 
         unsafe extern "system" fn tray_wnd_proc(
@@ -2110,6 +2434,32 @@ fn spawn_tray_thread(
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            if msg == WM_INPUT_MSG {
+                // Olay tabanli sifir-CPU tus algilama (Raw Input RIDEV_INPUTSINK)
+                let mut raw: RawInputKb = std::mem::zeroed();
+                let mut sz = std::mem::size_of::<RawInputKb>() as u32;
+                let hdr_sz = std::mem::size_of::<RawInputHeader>() as u32;
+                let got = GetRawInputData(
+                    lparam.0 as *mut c_void,
+                    0x1000_0003, // RID_INPUT
+                    &mut raw as *mut _ as *mut c_void,
+                    &mut sz,
+                    hdr_sz,
+                );
+                if got != u32::MAX && got > 0 && raw.header.dw_type == 1 {
+                    RAW_LAST_INPUT_TICK.store(GetTickCount(), Ordering::Relaxed);
+                    let vk = raw.keyboard.vkey as usize;
+                    if vk >= 8 && vk < 255 && vk != 0x10 && vk != 0x11 && vk != 0x12 {
+                        let is_up = (raw.keyboard.flags & 1) != 0; // RI_KEY_BREAK
+                        if is_up {
+                            RAW_KEY_DOWN[vk].store(false, Ordering::Relaxed);
+                        } else if !RAW_KEY_DOWN[vk].swap(true, Ordering::Relaxed) {
+                            TRAY_KEY_EVENTS.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             let tb_msg = TRAY_TASKBAR_MSG.load(Ordering::Relaxed);
             if tb_msg != 0 && msg == tb_msg {
                 TRAY_CMD.store(4, Ordering::Release);
@@ -2194,6 +2544,9 @@ fn spawn_tray_thread(
                 Err(_) => return,
             };
 
+            // Global klavye Raw Input kaydi (arka planda gizliyken ve oyunlarda 0% bosta CPU)
+            let _ = ensure_keyboard_raw_input(tray_hwnd.0);
+
             let custom_icon = create_tray_icon();
             let hicon: HICON = custom_icon
                 .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
@@ -2219,25 +2572,61 @@ fn spawn_tray_thread(
             let my_pid = GetCurrentProcessId();
             let mut main_hwnd: Option<HWND> = None;
             let mut restore_cooldown = Instant::now();
+            let mut pending_start_hide = start_in_tray;
+            let mut flush_paint_at: Option<Instant> = None;
+            let mut raw_reclaimed_after_main = false;
+            let mut next_raw_check = Instant::now() + Duration::from_millis(250);
+            let mut timer_fast = start_in_tray;
+            let _ = SetTimer(tray_hwnd, 1, if timer_fast { 25 } else { 200 }, None);
 
-            while !quit.load(Ordering::Relaxed) {
-                let mut msg = MSG::default();
-                while PeekMessageW(&mut msg, tray_hwnd, 0, 0, PM_REMOVE).as_bool() {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+            let mut msg = MSG::default();
+            while !quit.load(Ordering::Relaxed) && GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+                let is_timer = msg.message == WM_TIMER;
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+
+                // WM_INPUT sadece hizli atomik artirir; pencere denetimi yalnizca timer veya tray komutu gelince
+                let cmd = TRAY_CMD.swap(0, Ordering::AcqRel);
+                if cmd == 0 && !is_timer {
+                    continue;
                 }
 
                 if main_hwnd.map(|h| !IsWindow(h).as_bool()).unwrap_or(true) {
                     main_hwnd = find_main_window(my_pid);
                 }
 
-                match TRAY_CMD.swap(0, Ordering::AcqRel) {
+                // winit EventLoop::new() surecin klavye Raw Input kaydini kendi penceresiyle ezer.
+                // Ana pencere olusunca aninda geri alir, ardindan 2 sn'de bir koruma kontrolu yapar.
+                if main_hwnd.is_some() && !raw_reclaimed_after_main {
+                    if ensure_keyboard_raw_input(tray_hwnd.0) {
+                        raw_reclaimed_after_main = true;
+                    }
+                    next_raw_check = Instant::now() + Duration::from_secs(2);
+                } else if Instant::now() >= next_raw_check {
+                    let _ = ensure_keyboard_raw_input(tray_hwnd.0);
+                    let last_t = RAW_LAST_INPUT_TICK.load(Ordering::Relaxed);
+                    if last_t != 0 && GetTickCount().wrapping_sub(last_t) > 1500 {
+                        clear_raw_key_down();
+                    }
+                    next_raw_check = Instant::now()
+                        + if raw_reclaimed_after_main {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_millis(250)
+                        };
+                }
+
+                match cmd {
                     1 => {
+                        pending_start_hide = false;
+                        flush_paint_at = None;
+                        sens.main_visible.store(true, Ordering::Release);
                         if let Some(mh) = main_hwnd {
                             restore_cooldown = Instant::now() + Duration::from_millis(600);
                             let _ = ShowWindow(mh, SW_RESTORE);
                             let _ = ShowWindow(mh, SW_SHOW);
                             let _ = SetForegroundWindow(mh);
+                            let _ = InvalidateRect(mh, None, false);
                         }
                     }
                     2 => {
@@ -2255,23 +2644,50 @@ fn spawn_tray_thread(
                     }
                     4 => {
                         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                        let _ = ensure_keyboard_raw_input(tray_hwnd.0);
                     }
                     _ => {}
                 }
 
-                // Simge durumuna kucultulunce gorev cubugundan tamamen gizle (bildirim alaninda kalir)
-                if let Some(mh) = main_hwnd {
-                    if IsWindowVisible(mh).as_bool()
-                        && IsIconic(mh).as_bool()
-                        && Instant::now() >= restore_cooldown
-                    {
-                        let _ = ShowWindow(mh, SW_HIDE);
+                // Gizlendikten 140 ms sonra tek bir WM_PAINT gonderip eframe'in ControlFlow::Poll
+                // dongusunu kesin olarak ControlFlow::Wait (0.00% CPU) uykusuna dusur!
+                if let Some(at) = flush_paint_at {
+                    if Instant::now() >= at {
+                        flush_paint_at = None;
+                        if !sens.main_visible.load(Ordering::Acquire) {
+                            if let Some(mh) = main_hwnd {
+                                let _ = PostMessageW(mh, WM_PAINT, WPARAM(0), LPARAM(0));
+                            }
+                        }
                     }
                 }
 
-                std::thread::sleep(Duration::from_millis(60));
+                // Baslangicta --tray ile acildiysa ilk gorunur oldugu anda hemen gizle;
+                // normal kullanimda simge durumuna kucultulunce gorev cubugundan gizle (bildirim alaninda kalir)
+                if let Some(mh) = main_hwnd {
+                    if pending_start_hide && IsWindowVisible(mh).as_bool() {
+                        sens.main_visible.store(false, Ordering::Release);
+                        let _ = ShowWindow(mh, SW_HIDE);
+                        pending_start_hide = false;
+                        flush_paint_at = Some(Instant::now() + Duration::from_millis(140));
+                    } else if IsWindowVisible(mh).as_bool()
+                        && IsIconic(mh).as_bool()
+                        && Instant::now() >= restore_cooldown
+                    {
+                        sens.main_visible.store(false, Ordering::Release);
+                        let _ = ShowWindow(mh, SW_HIDE);
+                        flush_paint_at = Some(Instant::now() + Duration::from_millis(140));
+                    }
+                }
+
+                let want_fast = pending_start_hide || flush_paint_at.is_some();
+                if want_fast != timer_fast {
+                    timer_fast = want_fast;
+                    let _ = SetTimer(tray_hwnd, 1, if timer_fast { 25 } else { 200 }, None);
+                }
             }
 
+            let _ = KillTimer(tray_hwnd, 1);
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             let _ = DestroyWindow(tray_hwnd);
             if let Some(ic) = custom_icon {
@@ -2279,6 +2695,329 @@ fn spawn_tray_thread(
             }
         }
     })
+}
+
+// ============================================================================
+//  Sistem Baslangici (Oturum Oncesi SYSTEM + Oturum Acilinca Bildirim Alani)
+// ============================================================================
+
+const GUI_ACTIVE_EVENT: &str = "Global\\TulparLedStudio_GuiActive";
+const TASK_BOOT: &str = "TulparLedStudio_Boot";
+const TASK_TRAY: &str = "TulparLedStudio_Tray";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CliArgs {
+    boot_led: bool,
+    start_in_tray: bool,
+    config_path: Option<String>,
+}
+
+fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> CliArgs {
+    let mut out = CliArgs::default();
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--boot-led" => out.boot_led = true,
+            "--tray" => out.start_in_tray = true,
+            "--config" => {
+                if let Some(p) = it.next() {
+                    if !p.is_empty() {
+                        out.config_path = Some(p);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_gui_active() -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let w = wide(GUI_ACTIVE_EVENT);
+    unsafe {
+        let h = OpenEventW(SYNCHRONIZE, 0, w.as_ptr());
+        if !h.is_null() {
+            CloseHandle(h);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct GuiActiveGuard(*mut c_void);
+
+impl Drop for GuiActiveGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn acquire_gui_guard() -> Option<GuiActiveGuard> {
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let w = wide(GUI_ACTIVE_EVENT);
+    unsafe {
+        let h = CreateEventW(null_mut(), 1, 1, w.as_ptr());
+        if h.is_null() {
+            return Some(GuiActiveGuard(null_mut()));
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return None;
+        }
+        Some(GuiActiveGuard(h))
+    }
+}
+
+/// Oturum acilmadan once (Session 0 / kilit ekrani) calisacak klavye rengini hesaplar.
+/// Masaustu henuz acilmadigi icin Ekran alt seridi seciliyse yumusak nefes alan guvenli aydinlatma uretir.
+fn render_boot_fallback(s: &Settings, t: f64) -> [f64; 3] {
+    let eff = if s.mode == Mode::Combine {
+        if s.cmb_bg { s.cmb_base } else { Mode::Combine }
+    } else {
+        s.mode
+    };
+    if eff == Mode::Screen || eff == Mode::Combine || eff == Mode::KeyFlash || eff == Mode::Music {
+        let sat = if s.white || s.key_white { 0.0 } else { 1.0 };
+        let floor = (s.key_idle / 100.0).clamp(0.20, 0.70);
+        let ceil = (floor + 0.25).min(0.90);
+        let x = (1.0 - (2.0 * PI * t * s.speed.max(0.25) / 5.0).cos()) / 2.0;
+        let v = floor + (ceil - floor) * x.powf(1.4);
+        hsv(s.base_hue, sat, v)
+    } else {
+        let inp = demo_inputs(t, s);
+        render_mode(s, eff, &inp, t)
+    }
+}
+
+/// Oturum acilmadan once SYSTEM olarak (Session 0) tamamen penceresiz LED motorunu calistirir.
+/// Kullanici oturum acip --tray basladiginda sifir titresimle (klavyeyi beyaza sifirlamadan) devredip cikar.
+fn run_boot_led_loop(s: Settings) {
+    if is_gui_active() {
+        return;
+    }
+    let start = Instant::now();
+    let mut led: Option<Led> = None;
+    let mut next_retry = 0.0f64;
+    let mut next_force = 0.0f64;
+
+    while !is_gui_active() {
+        let now = start.elapsed().as_secs_f64();
+        if led.is_none() && now >= next_retry {
+            match Led::load(&s.dll_path) {
+                Ok(l) => led = Some(l),
+                Err(_) => next_retry = now + 1.0,
+            }
+        }
+        if now >= next_force {
+            if let Some(l) = led.as_mut() {
+                l.last = 0;
+            }
+            next_force = now + 5.0;
+        }
+        let mut c = render_boot_fallback(&s, now);
+        let kb = if s.on { s.brightness } else { 0.0 };
+        c = [c[0] * kb, c[1] * kb, c[2] * kb];
+        if let Some(l) = led.as_mut() {
+            l.send(c[0], c[1], c[2]);
+        }
+        let interval_ms = frame_interval_ms(s.max_fps);
+        let sleep_us = (interval_ms * 1000.0).round() as u64;
+        std::thread::sleep(Duration::from_micros(sleep_us.clamp(16_000, 100_000)));
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn build_boot_task_xml(exe_path: &str, cfg_path: &str) -> String {
+    let exe_x = xml_escape(exe_path);
+    let args_x = xml_escape(&format!("--boot-led --config \"{}\"", cfg_path));
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <BootTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+    </BootTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>S-1-5-18</UserId>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <Hidden>true</Hidden>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{}</Command>\r\n\
+      <Arguments>{}</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        exe_x, args_x
+    )
+}
+
+fn build_tray_task_xml(exe_path: &str, user_id: &str) -> String {
+    let exe_x = xml_escape(exe_path);
+    let user_x = xml_escape(user_id);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n\
+<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n\
+  <Triggers>\r\n\
+    <LogonTrigger>\r\n\
+      <Enabled>true</Enabled>\r\n\
+      <UserId>{user}</UserId>\r\n\
+    </LogonTrigger>\r\n\
+  </Triggers>\r\n\
+  <Principals>\r\n\
+    <Principal id=\"Author\">\r\n\
+      <UserId>{user}</UserId>\r\n\
+      <LogonType>InteractiveToken</LogonType>\r\n\
+      <RunLevel>HighestAvailable</RunLevel>\r\n\
+    </Principal>\r\n\
+  </Principals>\r\n\
+  <Settings>\r\n\
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n\
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n\
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n\
+    <AllowHardTerminate>true</AllowHardTerminate>\r\n\
+    <StartWhenAvailable>true</StartWhenAvailable>\r\n\
+    <Enabled>true</Enabled>\r\n\
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n\
+  </Settings>\r\n\
+  <Actions Context=\"Author\">\r\n\
+    <Exec>\r\n\
+      <Command>{exe}</Command>\r\n\
+      <Arguments>--tray</Arguments>\r\n\
+    </Exec>\r\n\
+  </Actions>\r\n\
+</Task>\r\n",
+        user = user_x,
+        exe = exe_x
+    )
+}
+
+fn write_utf16le_bom(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for u in text.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(path, bytes)
+}
+
+fn current_windows_user() -> String {
+    if let Some(out) = run_hidden("whoami", &[]) {
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let dom = std::env::var("USERDOMAIN").unwrap_or_default();
+    let usr = std::env::var("USERNAME").unwrap_or_default();
+    if !dom.is_empty() && !usr.is_empty() {
+        format!("{}\\{}", dom, usr)
+    } else {
+        usr
+    }
+}
+
+fn run_schtasks(args: &[&str]) -> (bool, String) {
+    match std::process::Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(0x0800_0000)
+        .output()
+    {
+        Ok(out) => {
+            let msg = format!(
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout).trim(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            )
+            .trim()
+            .to_string();
+            (out.status.success(), msg)
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+fn is_autostart_enabled() -> bool {
+    run_schtasks(&["/Query", "/TN", TASK_TRAY]).0 && run_schtasks(&["/Query", "/TN", TASK_BOOT]).0
+}
+
+fn set_autostart(enable: bool, settings: &Settings) -> Result<(), String> {
+    if !enable {
+        let _ = run_schtasks(&["/Delete", "/TN", TASK_BOOT, "/F"]);
+        let _ = run_schtasks(&["/Delete", "/TN", TASK_TRAY, "/F"]);
+        return Ok(());
+    }
+
+    settings.save();
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("EXE yolu alınamadı: {}", e))?
+        .to_string_lossy()
+        .to_string();
+    let cfg = settings_path()
+        .ok_or_else(|| "Ayar dosyası yolu bulunamadı".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let user = current_windows_user();
+    if user.is_empty() {
+        return Err("Windows kullanıcı adı alınamadı".to_string());
+    }
+
+    let tmp = std::env::temp_dir();
+    let boot_xml_p = tmp.join("tulpar_led_boot_task.xml");
+    let tray_xml_p = tmp.join("tulpar_led_tray_task.xml");
+    write_utf16le_bom(&boot_xml_p, &build_boot_task_xml(&exe, &cfg))
+        .map_err(|e| format!("Boot XML yazılamadı: {}", e))?;
+    write_utf16le_bom(&tray_xml_p, &build_tray_task_xml(&exe, &user))
+        .map_err(|e| format!("Tray XML yazılamadı: {}", e))?;
+
+    let boot_xml_s = boot_xml_p.to_string_lossy().to_string();
+    let tray_xml_s = tray_xml_p.to_string_lossy().to_string();
+    let (ok_boot, msg_boot) = run_schtasks(&["/Create", "/TN", TASK_BOOT, "/XML", &boot_xml_s, "/F"]);
+    let (ok_tray, msg_tray) = run_schtasks(&["/Create", "/TN", TASK_TRAY, "/XML", &tray_xml_s, "/F"]);
+    let _ = std::fs::remove_file(&boot_xml_p);
+    let _ = std::fs::remove_file(&tray_xml_p);
+
+    if !ok_boot {
+        return Err(format!("Oturum öncesi görev oluşturulamadı: {}", msg_boot));
+    }
+    if !ok_tray {
+        return Err(format!("Oturum sonrası tepsi görevi oluşturulamadı: {}", msg_tray));
+    }
+    Ok(())
 }
 
 /// Sistem sesini (loopback) dinleyip seviye ve bas enerjisi uretir.
@@ -2401,31 +3140,6 @@ struct Status {
     send_ms: f64,
 }
 
-fn poll_keys(
-    prev: &mut [bool; 256],
-    keys: &mut VecDeque<f64>,
-    flash: &mut f64,
-    flash_hue: &mut f64,
-    glow: &mut f64,
-    last_press: &mut f64,
-    now: f64,
-) {
-    for vk in 8..255usize {
-        if vk == 0x10 || vk == 0x11 || vk == 0x12 {
-            continue;
-        }
-        let down = unsafe { ((GetAsyncKeyState(vk as i32) as u16) & 0x8000) != 0 };
-        if down && !prev[vk] {
-            keys.push_back(now);
-            *last_press = now;
-            *flash = 1.0;
-            *flash_hue = (*flash_hue + 0.06).fract();
-            *glow = (*glow + 0.07).min(1.0);
-        }
-        prev[vk] = down;
-    }
-}
-
 fn info_text(s: &Settings, i: &Inputs, sens: &Sensors) -> String {
     let screen_summary = || {
         let be = match sens.screen_backend.load(Ordering::Relaxed) {
@@ -2524,7 +3238,6 @@ fn engine(
     let mut next_retry = 0.0f64;
     let mut next_force = 0.0f64;
 
-    let mut prev_down = [false; 256];
     let mut keys: VecDeque<f64> = VecDeque::new();
     let mut flash = 0.0f64;
     let mut flash_hue = 0.0f64;
@@ -2682,7 +3395,15 @@ fn engine(
             false
         };
 
-        // Yazma
+        // Yazma (Raw Input olaylarindan sifir-CPU tuketimle okunur)
+        let pressed = TRAY_KEY_EVENTS.swap(0, Ordering::Relaxed);
+        for _ in 0..pressed.min(16) {
+            keys.push_back(now);
+            last_press = now;
+            flash = 1.0;
+            flash_hue = (flash_hue + 0.06).fract();
+            glow = (glow + 0.07).min(1.0);
+        }
         while let Some(&f) = keys.front() {
             if now - f > 3.0 {
                 keys.pop_front();
@@ -2834,39 +3555,23 @@ fn engine(
         {
             let mut stt = status.lock().unwrap();
             stt.color = [c255(c[0]) as u8, c255(c[1]) as u8, c255(c[2]) as u8];
-            stt.info = info_text(&s, &inp, &sens);
+            if sens.main_visible.load(Ordering::Relaxed) {
+                stt.info = info_text(&s, &inp, &sens);
+            }
             stt.error = err.clone();
             stt.send_ms = send_ms;
         }
 
-        // Bir sonraki kareye kadar tam ms araliginda bekle (30 FPS -> 33.3 ms, 24 FPS -> 41.7 ms)
+        // Bir sonraki kareye kadar tam ms araliginda tek blok uyku (0 gereksiz uyanma!)
         let interval_ms = frame_interval_ms(s.max_fps);
         let next_frame = now + interval_ms / 1000.0;
-        let need_keys = matches!(
-            s.mode,
-            Mode::KeyFlash | Mode::TypingHeat | Mode::Glow | Mode::IdleActive
-        ) || (s.mode == Mode::Combine && s.cmb_keys);
         while !quit.load(Ordering::Relaxed) {
             let tn = sens.epoch.elapsed().as_secs_f64();
             if tn >= next_frame {
                 break;
             }
-            if need_keys {
-                poll_keys(
-                    &mut prev_down,
-                    &mut keys,
-                    &mut flash,
-                    &mut flash_hue,
-                    &mut glow,
-                    &mut last_press,
-                    tn,
-                );
-                let rem_us = ((next_frame - tn) * 1_000_000.0).clamp(500.0, 8_000.0) as u64;
-                std::thread::sleep(Duration::from_micros(rem_us));
-            } else {
-                let rem_us = ((next_frame - tn) * 1_000_000.0).clamp(500.0, 100_000.0) as u64;
-                std::thread::sleep(Duration::from_micros(rem_us));
-            }
+            let rem_us = ((next_frame - tn) * 1_000_000.0).clamp(500.0, 100_000.0) as u64;
+            std::thread::sleep(Duration::from_micros(rem_us));
         }
     }
 
@@ -3190,16 +3895,36 @@ struct App {
     status: Arc<Mutex<Status>>,
     sens: Arc<Sensors>,
     seen_tray_toggle: u32,
+    auto_start: bool,
+    auto_start_msg: String,
+    eco_label: String,
+    hide_on_first_frame: bool,
     t0: Instant,
     saved_text: String,
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.hide_on_first_frame {
+            self.hide_on_first_frame = false;
+            self.sens.main_visible.store(false, Ordering::Release);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
         let cur_toggle = self.sens.tray_toggle_nonce.load(Ordering::Relaxed);
         if cur_toggle != self.seen_tray_toggle {
             self.seen_tray_toggle = cur_toggle;
             self.settings.on = self.shared.lock().unwrap().on;
+        }
+        // KRITIK: Pencere gizli veya simge durumundaysa request_repaint_after CAGIRMA!
+        // Aksi halde eframe 0.29 ControlFlow::Poll dongusune girip 1 cekirdegi %100 yakar.
+        let (minimized, focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        if minimized || !self.sens.main_visible.load(Ordering::Acquire) {
+            *self.shared.lock().unwrap() = self.settings.clone();
+            return;
         }
         let t = self.t0.elapsed().as_secs_f64();
         let st = self.status.lock().unwrap().clone();
@@ -3256,6 +3981,37 @@ impl eframe::App for App {
                 } else {
                     ui.colored_label(Color32::from_gray(130), "✓ kaydedildi (program bu ayarla açılır)");
                 }
+                ui.separator();
+                let resp = ui
+                    .checkbox(&mut self.auto_start, "Sistem başlangıcında çalıştır")
+                    .on_hover_text(
+                        "Etkinleştirildiğinde bilgisayar açılır açılmaz (oturum açılmadan önce) klavye ışığını başlatır; oturum açıldığında görev çubuğu yerine bildirim alanına küçültülmüş olarak devam eder.",
+                    );
+                if resp.changed() {
+                    match set_autostart(self.auto_start, &self.settings) {
+                        Ok(()) => {
+                            if self.auto_start {
+                                self.saved_text = self.settings.to_text();
+                                self.auto_start_msg =
+                                    "Başlangıç aktif (oturum öncesi + tepsi)".to_string();
+                            } else {
+                                self.auto_start_msg = "Başlangıç kapatıldı".to_string();
+                            }
+                        }
+                        Err(e) => {
+                            self.auto_start = !self.auto_start;
+                            self.auto_start_msg = format!("Hata: {}", e);
+                        }
+                    }
+                }
+                if !self.auto_start_msg.is_empty() {
+                    let col = if self.auto_start_msg.starts_with("Hata:") {
+                        Color32::from_rgb(255, 110, 110)
+                    } else {
+                        Color32::from_rgb(120, 210, 150)
+                    };
+                    ui.colored_label(col, &self.auto_start_msg);
+                }
             });
             ui.add_space(6.0);
         });
@@ -3272,6 +4028,8 @@ impl eframe::App for App {
                 } else {
                     ui.colored_label(Color32::from_rgb(255, 100, 100), format!("● {}", st.error));
                 }
+                ui.separator();
+                ui.colored_label(Color32::from_rgb(110, 210, 150), &self.eco_label);
                 ui.separator();
                 ui.label(format!(
                     "{} FPS ({:.1} ms)",
@@ -3296,14 +4054,8 @@ impl eframe::App for App {
 
         *self.shared.lock().unwrap() = self.settings.clone();
         let interval_ms = frame_interval_ms(self.settings.max_fps);
-        let (minimized, focused) = ctx.input(|i| {
-            let vp = i.viewport();
-            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
-        });
-        if minimized {
-            ctx.request_repaint_after(Duration::from_millis(500));
-        } else if !focused {
-            ctx.request_repaint_after(Duration::from_millis(interval_ms.max(120.0).round() as u64));
+        if !focused {
+            ctx.request_repaint_after(Duration::from_millis(interval_ms.max(150.0).round() as u64));
         } else {
             ctx.request_repaint_after(Duration::from_micros(
                 (interval_ms.max(16.666) * 1000.0).round() as u64,
@@ -3321,39 +4073,110 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn main() -> Result<(), eframe::Error> {
-    // Yonetici degilse kendini yonetici olarak yeniden baslat.
+    // Sureci hemen yalnizca Verimlilik (E) cekirdeklerine sabitle ve Windows 11 EcoQoS ac!
+    let eco = apply_efficiency_mode();
+
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli = parse_cli_args(raw_args.clone());
+
+    // Oturum oncesi (SYSTEM / Session 0) penceresiz LED modu:
+    if cli.boot_led {
+        let s = Settings::load_from_path(
+            cli.config_path
+                .as_deref()
+                .map(std::path::Path::new)
+                .or_else(|| settings_path().as_deref().map(|_| std::path::Path::new("")))
+                .filter(|p| !p.as_os_str().is_empty())
+                .or(None),
+        );
+        let s = if cli.config_path.is_some() {
+            s
+        } else {
+            Settings::load()
+        };
+        run_boot_led_loop(s);
+        return Ok(());
+    }
+
+    // Yonetici degilse ayni argumanlarla kendini yonetici olarak yeniden baslat.
     unsafe {
         if IsUserAnAdmin() == 0 {
             if let Ok(exe) = std::env::current_exe() {
                 let wexe = wide(&exe.to_string_lossy());
                 let verb = wide("runas");
-                ShellExecuteW(null_mut(), verb.as_ptr(), wexe.as_ptr(), null(), null(), 1);
+                let joined = raw_args
+                    .iter()
+                    .map(|a| {
+                        if a.contains(' ') {
+                            format!("\"{}\"", a)
+                        } else {
+                            a.clone()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let wparams = wide(&joined);
+                let p_ptr = if joined.is_empty() {
+                    null()
+                } else {
+                    wparams.as_ptr()
+                };
+                ShellExecuteW(null_mut(), verb.as_ptr(), wexe.as_ptr(), p_ptr, null(), 1);
             }
             return Ok(());
         }
     }
 
-    let settings = Settings::load();
+    // Tek ornek korumasi: zaten calisan bir etkilesimli ornek varsa onu one getir ve cik.
+    let _gui_guard = match acquire_gui_guard() {
+        Some(g) => g,
+        None => {
+            if !cli.start_in_tray {
+                if let Some(mh) = find_any_main_window() {
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+                    };
+                    unsafe {
+                        let _ = ShowWindow(mh, SW_RESTORE);
+                        let _ = ShowWindow(mh, SW_SHOW);
+                        let _ = SetForegroundWindow(mh);
+                    }
+                }
+            }
+            return Ok(());
+        }
+    };
+
+    let settings = if let Some(ref p) = cli.config_path {
+        Settings::load_from_path(Some(std::path::Path::new(p)))
+    } else {
+        Settings::load()
+    };
     let first_text = settings.to_text();
+    let auto_start = is_autostart_enabled();
     let shared = Arc::new(Mutex::new(settings.clone()));
     let status = Arc::new(Mutex::new(Status::default()));
-    let sens = Arc::new(Sensors::new());
+    let sens = Arc::new(Sensors::new(!cli.start_in_tray));
     sens.max_fps.store(settings.max_fps.clamp(1, 60), Ordering::Relaxed);
     let quit = Arc::new(AtomicBool::new(false));
 
     spawn_sensor_threads(sens.clone());
     let overlay_thread = spawn_overlay_thread(sens.clone(), quit.clone());
-    let tray_thread = spawn_tray_thread(shared.clone(), sens.clone(), quit.clone());
+    let tray_thread = spawn_tray_thread(shared.clone(), sens.clone(), quit.clone(), cli.start_in_tray);
 
     let eng = {
         let (a, b, c, d) = (shared.clone(), status.clone(), sens.clone(), quit.clone());
         std::thread::spawn(move || engine(a, b, c, d))
     };
 
+    let mut vp = egui::ViewportBuilder::default()
+        .with_inner_size([1150.0, 760.0])
+        .with_min_inner_size([900.0, 620.0]);
+    if cli.start_in_tray {
+        vp = vp.with_active(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1150.0, 760.0])
-            .with_min_inner_size([900.0, 620.0]),
+        viewport: vp,
         ..Default::default()
     };
 
@@ -3363,6 +4186,10 @@ fn main() -> Result<(), eframe::Error> {
         status,
         sens,
         seen_tray_toggle: 0,
+        auto_start,
+        auto_start_msg: String::new(),
+        eco_label: eco.label(),
+        hide_on_first_frame: cli.start_in_tray,
         t0: Instant::now(),
         saved_text: first_text,
     };
@@ -3534,5 +4361,257 @@ mod tests {
         let (_, _, vd) = rgb_to_hsv(out_dark);
         let (_, _, vb) = rgb_to_hsv(out_bright);
         assert!(vd < 0.30 && vb > 0.99, "Combine Screen dark={} bright={}", vd, vb);
+    }
+
+    #[test]
+    fn test_cli_arg_parsing() {
+        let empty = parse_cli_args(Vec::<String>::new());
+        assert_eq!(empty, CliArgs { boot_led: false, start_in_tray: false, config_path: None });
+
+        let tray = parse_cli_args(vec!["--tray".to_string()]);
+        assert!(tray.start_in_tray && !tray.boot_led);
+
+        let boot = parse_cli_args(vec![
+            "--boot-led".to_string(),
+            "--config".to_string(),
+            r"C:\Users\aliha\AppData\Roaming\TulparLedStudio\ayarlar.txt".to_string(),
+        ]);
+        assert!(boot.boot_led && !boot.start_in_tray);
+        assert_eq!(
+            boot.config_path.as_deref(),
+            Some(r"C:\Users\aliha\AppData\Roaming\TulparLedStudio\ayarlar.txt")
+        );
+    }
+
+    #[test]
+    fn test_task_scheduler_xml_generation() {
+        let boot_xml = build_boot_task_xml(
+            r"C:\Apps\A&B\TulparLedStudio_v4.exe",
+            r"C:\Users\aliha\AppData\Roaming\TulparLedStudio\ayarlar.txt",
+        );
+        assert!(boot_xml.contains("<BootTrigger>"));
+        assert!(boot_xml.contains("<UserId>S-1-5-18</UserId>"));
+        assert!(boot_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(boot_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(boot_xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"));
+        assert!(boot_xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(boot_xml.contains("A&amp;B"));
+        assert!(boot_xml.contains("--boot-led --config &quot;"));
+
+        let tray_xml = build_tray_task_xml(r"C:\Apps\TulparLedStudio_v4.exe", r"PC\aliha");
+        assert!(tray_xml.contains("<LogonTrigger>"));
+        assert!(tray_xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(tray_xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
+        assert!(tray_xml.contains("<Arguments>--tray</Arguments>"));
+        assert!(tray_xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
+        assert!(tray_xml.contains("<UserId>PC\\aliha</UserId>"));
+    }
+
+    #[test]
+    fn test_boot_led_prelogin_fallback() {
+        let d = Settings::default(); // Mode::Combine + Screen base
+        let c = render_boot_fallback(&d, 0.5);
+        let (_, _, v) = rgb_to_hsv(c);
+        assert!(v >= 0.19 && v <= 0.91, "pre-login glow should be clearly visible, got {}", v);
+
+        let mut static_s = Settings::default();
+        static_s.mode = Mode::Static;
+        static_s.white = false;
+        static_s.base_hue = 0.0; // red
+        let cr = render_boot_fallback(&static_s, 0.5);
+        assert!(cr[0] > 250.0 && cr[1] < 5.0 && cr[2] < 5.0);
+    }
+
+    #[test]
+    fn test_e_core_extraction_and_live_eco_mode() {
+        // Sentetik 6P + 8E (i7-12700H benzeri) CpuSet tamponu
+        let mut buf = Vec::new();
+        for lp in 0u8..20u8 {
+            let mut rec = [0u8; 32];
+            rec[0..4].copy_from_slice(&32u32.to_le_bytes()); // size
+            rec[4..8].copy_from_slice(&0u32.to_le_bytes());  // CpuSetInformation
+            rec[8..12].copy_from_slice(&(0x100u32 + lp as u32).to_le_bytes()); // id
+            rec[12..14].copy_from_slice(&0u16.to_le_bytes()); // group 0
+            rec[14] = lp;
+            rec[18] = if lp < 12 { 1 } else { 0 }; // 0..11 P-core, 12..19 E-core
+            buf.extend_from_slice(&rec);
+        }
+        let (ids, mask) = extract_e_cores(&buf);
+        assert_eq!(ids.len(), 8);
+        assert_eq!(mask, 0xFF000);
+
+        // Homojen (tek sinifli) islemcide bos donmeli
+        let mut homo = Vec::new();
+        for lp in 0u8..8u8 {
+            let mut rec = [0u8; 32];
+            rec[0..4].copy_from_slice(&32u32.to_le_bytes());
+            rec[8..12].copy_from_slice(&(0x100u32 + lp as u32).to_le_bytes());
+            rec[14] = lp;
+            rec[18] = 0;
+            homo.extend_from_slice(&rec);
+        }
+        let (h_ids, h_mask) = extract_e_cores(&homo);
+        assert!(h_ids.is_empty() && h_mask == 0);
+
+        // Gercek donanimda canli E-Core sabitleme + EcoQoS testi!
+        let info = apply_efficiency_mode();
+        println!("LIVE_ECO_TEST: e_core_count={} mask=0x{:X} eco_qos_ok={} label={}",
+            info.e_core_count, info.e_core_mask, info.eco_qos_ok, info.label());
+        assert!(info.eco_qos_ok, "Windows EcoQoS etkinlestirilemedi");
+        if info.e_core_count > 0 {
+            let (mut pm, mut sm) = (0usize, 0usize);
+            let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut pm, &mut sm) };
+            assert_ne!(ok, 0);
+            assert_eq!(pm, info.e_core_mask, "Process affinity E-Core maskesiyle eslesmedi");
+        }
+    }
+
+    #[test]
+    fn test_raw_keyboard_reclaim_after_overwrite() {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE,
+            WNDCLASSW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn test_wnd_proc(
+            h: HWND,
+            m: u32,
+            w: WPARAM,
+            l: LPARAM,
+        ) -> LRESULT {
+            DefWindowProcW(h, m, w, l)
+        }
+
+        unsafe {
+            let hinst = GetModuleHandleW(None).expect("GetModuleHandleW");
+            let cls_w = wide("TulparRawInputTestClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let t1 = wide("TulparTestTray");
+            let t2 = wide("TulparTestWinit");
+            let tray_win = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR(t1.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("tray_win");
+            let winit_sim_win = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR(t2.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("winit_sim_win");
+
+            // 1) Bizim tray penceresi klavye Raw Input'u alir
+            assert!(ensure_keyboard_raw_input(tray_win.0));
+            assert!(is_keyboard_raw_input_ours(tray_win.0));
+
+            // 2) winit EventLoop::new() simulasyonu: fare (0x02) + klavye (0x06) RIDEV_DEVNOTIFY ile ezer
+            let winit_devs = [
+                RawInputDevice {
+                    usage_page: 0x01,
+                    usage: 0x02,
+                    flags: 0x0000_2000, // RIDEV_DEVNOTIFY
+                    hwnd_target: winit_sim_win.0,
+                },
+                RawInputDevice {
+                    usage_page: 0x01,
+                    usage: 0x06,
+                    flags: 0x0000_2000, // RIDEV_DEVNOTIFY (RIDEV_INPUTSINK yok!)
+                    hwnd_target: winit_sim_win.0,
+                },
+            ];
+            let reg_ok = RegisterRawInputDevices(
+                winit_devs.as_ptr(),
+                winit_devs.len() as u32,
+                std::mem::size_of::<RawInputDevice>() as u32,
+            );
+            assert_ne!(reg_ok, 0, "winit Raw Input simulasyonu basarisiz");
+            assert!(
+                !is_keyboard_raw_input_ours(tray_win.0),
+                "winit kaydi klavye Raw Input'u ezmis olmali"
+            );
+
+            // 3) Kendi kendini onaran geri alma: yalnizca klavyeyi RIDEV_INPUTSINK ile tray_win'e geri al
+            assert!(ensure_keyboard_raw_input(tray_win.0));
+            assert!(
+                is_keyboard_raw_input_ours(tray_win.0),
+                "ensure_keyboard_raw_input klavyeyi geri alamadi"
+            );
+
+            // 4) winit'in fare Raw Input kaydinin bozulmadigini dogrula
+            let mut devs = [RawInputDevice {
+                usage_page: 0,
+                usage: 0,
+                flags: 0,
+                hwnd_target: null_mut(),
+            }; 16];
+            let mut cnt = devs.len() as u32;
+            let got = GetRegisteredRawInputDevices(
+                devs.as_mut_ptr(),
+                &mut cnt,
+                std::mem::size_of::<RawInputDevice>() as u32,
+            );
+            assert_ne!(got, u32::MAX);
+            let mouse_preserved = devs[..(got as usize).min(devs.len())].iter().any(|d| {
+                d.usage_page == 0x01 && d.usage == 0x02 && d.hwnd_target == winit_sim_win.0
+            });
+            assert!(mouse_preserved, "winit fare Raw Input kaydi korunmali");
+
+            println!(
+                "LIVE_RAW_INPUT_TEST: reclaimed=true mouse_preserved={}",
+                mouse_preserved
+            );
+
+            // Temizlik
+            let remove_devs = [
+                RawInputDevice {
+                    usage_page: 0x01,
+                    usage: 0x02,
+                    flags: 0x0000_0001, // RIDEV_REMOVE
+                    hwnd_target: null_mut(),
+                },
+                RawInputDevice {
+                    usage_page: 0x01,
+                    usage: 0x06,
+                    flags: 0x0000_0001, // RIDEV_REMOVE
+                    hwnd_target: null_mut(),
+                },
+            ];
+            let _ = RegisterRawInputDevices(
+                remove_devs.as_ptr(),
+                remove_devs.len() as u32,
+                std::mem::size_of::<RawInputDevice>() as u32,
+            );
+            let _ = DestroyWindow(tray_win);
+            let _ = DestroyWindow(winit_sim_win);
+        }
     }
 }
