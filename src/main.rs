@@ -1,7 +1,6 @@
 #![windows_subsystem = "windows"]
-//! Tulpar LED Studio - Tulpar T5 V23.4 tek bolgeli klavye icin efekt programi.
+//! Tulpar LED Studio - Tulpar T5 V23.4 tek bolgeli klavye icin LED kontrol programi.
 //! InsydeDCHU.dll -> SetDCHU_Data(103, ...) yolunu kullanir (tulpar_led.ps1 ile ayni yontem).
-//! Performans sekmesi: cc30wk.exe araciligiyla CPU guc modu, DCHU ile fan/sicaklik okuma.
 
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
@@ -10,7 +9,7 @@ use std::f64::consts::PI;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,7 +99,7 @@ extern "system" {
     fn CreateCompatibleDC(dc: *mut c_void) -> *mut c_void;
     fn CreateCompatibleBitmap(dc: *mut c_void, w: i32, h: i32) -> *mut c_void;
     fn SelectObject(dc: *mut c_void, obj: *mut c_void) -> *mut c_void;
-    fn StretchBlt(
+    fn BitBlt(
         dst: *mut c_void,
         x: i32,
         y: i32,
@@ -109,11 +108,8 @@ extern "system" {
         src: *mut c_void,
         sx: i32,
         sy: i32,
-        sw: i32,
-        sh: i32,
         rop: u32,
     ) -> i32;
-    fn SetStretchBltMode(dc: *mut c_void, mode: i32) -> i32;
     fn GetDIBits(
         dc: *mut c_void,
         bmp: *mut c_void,
@@ -137,70 +133,6 @@ extern "system" {
         dir: *const u16,
         show: i32,
     ) -> isize;
-}
-
-#[repr(C)]
-struct PdhFmtValue {
-    status: u32,
-    _pad: u32,
-    value: f64,
-}
-#[link(name = "pdh")]
-extern "system" {
-    fn PdhOpenQueryW(src: *const u16, user: usize, q: *mut isize) -> i32;
-    fn PdhAddEnglishCounterW(q: isize, path: *const u16, user: usize, c: *mut isize) -> i32;
-    fn PdhCollectQueryData(q: isize) -> i32;
-    fn PdhGetFormattedCounterValue(c: isize, fmt: u32, ctype: *mut u32, val: *mut PdhFmtValue) -> i32;
-}
-
-/// Gercek CPU frekansi (Gorev Yoneticisi ile ayni yontem):
-/// "Processor Frequency" x "% Processor Performance" / 100
-struct PdhFreq {
-    q: isize,
-    perf: isize,
-    frq: isize,
-    ok: bool,
-}
-impl PdhFreq {
-    fn new() -> PdhFreq {
-        unsafe {
-            let mut q: isize = 0;
-            if PdhOpenQueryW(null(), 0, &mut q) != 0 {
-                return PdhFreq { q: 0, perf: 0, frq: 0, ok: false };
-            }
-            let (mut c1, mut c2): (isize, isize) = (0, 0);
-            let p1 = wide("\\Processor Information(_Total)\\% Processor Performance");
-            let p2 = wide("\\Processor Information(_Total)\\Processor Frequency");
-            let r1 = PdhAddEnglishCounterW(q, p1.as_ptr(), 0, &mut c1);
-            let r2 = PdhAddEnglishCounterW(q, p2.as_ptr(), 0, &mut c2);
-            let ok = r1 == 0 && r2 == 0;
-            if ok {
-                PdhCollectQueryData(q);
-            }
-            PdhFreq { q, perf: c1, frq: c2, ok }
-        }
-    }
-    fn read(&mut self) -> Option<f64> {
-        if !self.ok {
-            return None;
-        }
-        unsafe {
-            if PdhCollectQueryData(self.q) != 0 {
-                return None;
-            }
-            let mut a = PdhFmtValue { status: 0, _pad: 0, value: 0.0 };
-            let mut b = PdhFmtValue { status: 0, _pad: 0, value: 0.0 };
-            let mut t = 0u32;
-            if PdhGetFormattedCounterValue(self.perf, 0x200, &mut t, &mut a) != 0 {
-                return None;
-            }
-            if PdhGetFormattedCounterValue(self.frq, 0x200, &mut t, &mut b) != 0 {
-                return None;
-            }
-            let mhz = b.value * a.value / 100.0;
-            if mhz > 100.0 && mhz < 8000.0 { Some(mhz) } else { None }
-        }
-    }
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -509,10 +441,18 @@ struct Settings {
     caps_hue: f64,
     caps_strength: f64,
     cmb_bg: bool,
-    // ekran seridi: renge gore parlaklik
+    // ekran seridi: renge gore parlaklik & cizgi gostergesi
     screen_adapt: bool,
     screen_min: f64,
     screen_gamma: f64,
+    screen_show_line: bool,
+    // global max FPS siniri (ms araligina cevrilerek kaynak kullanimi sinirlanir)
+    max_fps: u32,
+}
+
+/// Global Max FPS degerini milisaniye gonderim araligina cevirir (orn. 30 FPS -> 33.3 ms, 24 FPS -> 41.7 ms).
+fn frame_interval_ms(fps: u32) -> f64 {
+    1000.0 / (fps.clamp(1, 60) as f64)
 }
 
 fn default_dll() -> String {
@@ -541,38 +481,40 @@ fn default_dll() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
-            mode: Mode::Rainbow,
+            mode: Mode::Combine,
             on: true,
             brightness: 1.0,
-            speed: 1.0,
+            speed: 0.7,
             base_hue: 0.0,
-            white: false,
+            white: true,
             sys_src: SysSrc::Cpu,
             idle_breathe_after: 8.0,
             idle_off_after: 120.0,
-            music_gain: 4.0,
-            screen_strip: 12.0,
-            screen_vivid: 1.4,
+            music_gain: 12.0,
+            screen_strip: 6.0,
+            screen_vivid: 1.0,
             pomo_work: 25.0,
             pomo_break: 5.0,
             pomo_start_nonce: 0,
             pomo_reset_nonce: 0,
             ping_host: "1.1.1.1".to_string(),
             dll_path: default_dll(),
-            key_idle: 10.0,
-            key_mono: false,
+            key_idle: 15.0,
+            key_mono: true,
             key_white: true,
             key_hue: 0.0,
-            key_hold: 1.5,
+            key_hold: 2.0,
             cmb_base: Mode::Screen,
             cmb_keys: true,
             cmb_caps: true,
             caps_hue: 0.0,
-            caps_strength: 60.0,
+            caps_strength: 100.0,
             cmb_bg: true,
             screen_adapt: true,
-            screen_min: 5.0,
-            screen_gamma: 1.6,
+            screen_min: 1.0,
+            screen_gamma: 1.0,
+            screen_show_line: false,
+            max_fps: 30,
         }
     }
 }
@@ -637,6 +579,8 @@ impl Settings {
         t.push_str(&format!("screen_adapt={}\n", if self.screen_adapt { 1 } else { 0 }));
         t.push_str(&format!("screen_min={}\n", self.screen_min));
         t.push_str(&format!("screen_gamma={}\n", self.screen_gamma));
+        t.push_str(&format!("screen_show_line={}\n", if self.screen_show_line { 1 } else { 0 }));
+        t.push_str(&format!("max_fps={}\n", self.max_fps));
         t
     }
 
@@ -645,11 +589,14 @@ impl Settings {
     }
 
     fn load() -> Settings {
+        match settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(t) => Settings::from_text(&t),
+            None => Settings::default(),
+        }
+    }
+
+    fn from_text(text: &str) -> Settings {
         let mut st = Settings::default();
-        let text = match settings_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(t) => t,
-            None => return st,
-        };
         for line in text.lines() {
             let mut it = line.splitn(2, '=');
             let k = it.next().unwrap_or("").trim();
@@ -702,7 +649,7 @@ impl Settings {
                 }
                 "screen_strip" => {
                     if let Some(x) = num {
-                        st.screen_strip = x.max(4.0).min(40.0);
+                        st.screen_strip = x.max(1.0).min(99.0);
                     }
                 }
                 "screen_vivid" => {
@@ -729,12 +676,18 @@ impl Settings {
                 "screen_adapt" => st.screen_adapt = v == "1",
                 "screen_min" => {
                     if let Some(x) = num {
-                        st.screen_min = x.max(0.0).min(40.0);
+                        st.screen_min = x.max(0.0).min(100.0);
                     }
                 }
                 "screen_gamma" => {
                     if let Some(x) = num {
-                        st.screen_gamma = x.max(1.0).min(3.0);
+                        st.screen_gamma = x.max(1.0).min(3.5);
+                    }
+                }
+                "screen_show_line" => st.screen_show_line = v == "1",
+                "max_fps" => {
+                    if let Some(x) = num {
+                        st.max_fps = (x.round() as i64).clamp(1, 60) as u32;
                     }
                 }
                 "key_idle" => {
@@ -868,7 +821,12 @@ fn render(s: &Settings, i: &Inputs, t: f64) -> [f64; 3] {
     if s.cmb_caps && i.caps {
         // Parlakligi koru, sadece rengi caps rengine cevir (tus patlamasi kaybolmasin)
         let (_, _, v) = rgb_to_hsv(out);
-        let v = v.max(0.35 * (1.0 - clamp01(i.act)));
+        let caps_floor = if s.cmb_bg && s.cmb_base == Mode::Screen && s.screen_adapt {
+            (s.screen_min / 100.0).max(0.10)
+        } else {
+            0.35
+        };
+        let v = v.max(caps_floor * (1.0 - clamp01(i.act)));
         let tint = hsv(s.caps_hue, 1.0, v);
         out = lerp3(out, tint, clamp01(s.caps_strength / 100.0));
     }
@@ -1076,12 +1034,18 @@ struct Sensors {
     audio_bass: AtomicU32,
     audio_last_ms: AtomicU64,
     screen_rgb: AtomicU32,
+    screen_dom_rgb: AtomicU32,
+    screen_lvl_pct: AtomicU32,
+    screen_backend: AtomicU32, // 0=beklemede, 1=DXGI, 2=GDI
     screen_on: AtomicBool,
+    screen_show_line: AtomicBool,
     screen_strip: AtomicU32,
     screen_vivid: AtomicU32,
     screen_adapt: AtomicBool,
     screen_min: AtomicU32,
     screen_gamma: AtomicU32,
+    max_fps: AtomicU32,
+    tray_toggle_nonce: AtomicU32,
 }
 
 impl Sensors {
@@ -1097,12 +1061,18 @@ impl Sensors {
             audio_bass: AtomicU32::new(0),
             audio_last_ms: AtomicU64::new(0),
             screen_rgb: AtomicU32::new(0),
+            screen_dom_rgb: AtomicU32::new(0),
+            screen_lvl_pct: AtomicU32::new(0),
+            screen_backend: AtomicU32::new(0),
             screen_on: AtomicBool::new(false),
-            screen_strip: AtomicU32::new(f2u(12.0)),
-            screen_vivid: AtomicU32::new(f2u(1.4)),
+            screen_show_line: AtomicBool::new(false),
+            screen_strip: AtomicU32::new(f2u(6.0)),
+            screen_vivid: AtomicU32::new(f2u(1.0)),
             screen_adapt: AtomicBool::new(true),
-            screen_min: AtomicU32::new(f2u(5.0)),
-            screen_gamma: AtomicU32::new(f2u(1.6)),
+            screen_min: AtomicU32::new(f2u(1.0)),
+            screen_gamma: AtomicU32::new(f2u(1.0)),
+            max_fps: AtomicU32::new(30),
+            tray_toggle_nonce: AtomicU32::new(0),
         }
     }
 }
@@ -1180,125 +1150,1135 @@ fn spawn_sensor_threads(sens: Arc<Sensors>) {
         }
     });
 
-    // Ekran alt seridi
+    // Ekran cizgisi yakalama (DXGI Desktop Duplication + dusuk yuklu GDI yedek, tam ms araligi)
     let s3 = sens;
-    std::thread::spawn(move || loop {
-        if !s3.screen_on.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(250));
-            continue;
+    std::thread::spawn(move || {
+        let mut dxgi: Option<DxgiCapturer> = None;
+        let mut dxgi_retry_at = Instant::now();
+        let mut gdi = GdiLineCapturer::new();
+        let mut last_cfg: (u32, u32, bool, u32, u32) = (0, 0, false, 0, 0);
+
+        loop {
+            if !s3.screen_on.load(Ordering::Relaxed) {
+                if dxgi.is_some() {
+                    dxgi = None;
+                }
+                s3.screen_backend.store(0, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+
+            let t_cap = Instant::now();
+            let strip_u = s3.screen_strip.load(Ordering::Relaxed);
+            let vivid_u = s3.screen_vivid.load(Ordering::Relaxed);
+            let adapt = s3.screen_adapt.load(Ordering::Relaxed);
+            let min_u = s3.screen_min.load(Ordering::Relaxed);
+            let gamma_u = s3.screen_gamma.load(Ordering::Relaxed);
+            let cfg = (strip_u, vivid_u, adapt, min_u, gamma_u);
+            let cfg_changed = cfg != last_cfg;
+
+            let strip = u2f(strip_u);
+            let vivid = u2f(vivid_u);
+            let vmin = u2f(min_u) / 100.0;
+            let gamma = u2f(gamma_u);
+
+            // DXGI baslat (Optimus/hibrit GPU'da birincil monitor adapterini otomatik bulur)
+            if dxgi.is_none() && Instant::now() >= dxgi_retry_at {
+                match DxgiCapturer::new() {
+                    Some(d) => dxgi = Some(d),
+                    None => dxgi_retry_at = Instant::now() + Duration::from_secs(3),
+                }
+            }
+
+            let mut updated: Option<(LineAnalysis, u32)> = None;
+            let mut dxgi_unchanged = false;
+
+            if let Some(d) = dxgi.as_mut() {
+                match d.capture_band(strip, vivid, adapt, vmin, gamma) {
+                    Ok(Some(res)) => updated = Some((res, 1)),
+                    Ok(None) => {
+                        // Ekran degismedi: 0 GPU kopyasi! Yalnizca ayar degistiyse son seridi yeniden analiz et.
+                        s3.screen_backend.store(1, Ordering::Relaxed);
+                        if cfg_changed {
+                            if let Some(res) = d.reanalyze_last(vivid, adapt, vmin, gamma) {
+                                updated = Some((res, 1));
+                            } else if let Some(res) = gdi.capture_band(strip, vivid, adapt, vmin, gamma) {
+                                updated = Some((res, 2));
+                            }
+                        } else {
+                            dxgi_unchanged = true;
+                        }
+                    }
+                    Err(_) => {
+                        // Cozunurluk degisimi / UAC / HDR: DXGI'yi birak ve GDI yedegine gec
+                        dxgi = None;
+                        dxgi_retry_at = Instant::now() + Duration::from_secs(3);
+                    }
+                }
+            }
+
+            if updated.is_none() && !dxgi_unchanged {
+                if let Some(res) = gdi.capture_band(strip, vivid, adapt, vmin, gamma) {
+                    updated = Some((res, 2));
+                }
+            }
+
+            if let Some((res, backend)) = updated {
+                last_cfg = cfg;
+                let r = c255(res.out_rgb[0]);
+                let g = c255(res.out_rgb[1]);
+                let b = c255(res.out_rgb[2]);
+                s3.screen_rgb.store((r << 16) | (g << 8) | b, Ordering::Relaxed);
+                let dom = ((res.dom_rgb[0] as u32) << 16)
+                    | ((res.dom_rgb[1] as u32) << 8)
+                    | (res.dom_rgb[2] as u32);
+                s3.screen_dom_rgb.store(dom, Ordering::Relaxed);
+                s3.screen_lvl_pct.store(res.level_pct, Ordering::Relaxed);
+                s3.screen_backend.store(backend, Ordering::Relaxed);
+            }
+
+            let interval_ms = frame_interval_ms(s3.max_fps.load(Ordering::Relaxed));
+            let target = Duration::from_micros((interval_ms * 1000.0).round() as u64);
+            if let Some(rem) = target.checked_sub(t_cap.elapsed()) {
+                std::thread::sleep(rem);
+            }
         }
-        let strip = u2f(s3.screen_strip.load(Ordering::Relaxed));
-        let vivid = u2f(s3.screen_vivid.load(Ordering::Relaxed));
-        let adapt = s3.screen_adapt.load(Ordering::Relaxed);
-        let vmin = u2f(s3.screen_min.load(Ordering::Relaxed)) / 100.0;
-        let gamma = u2f(s3.screen_gamma.load(Ordering::Relaxed));
-        if let Some(c) = capture_strip(strip, vivid, adapt, vmin, gamma) {
-            let r = c[0].max(0.0).min(255.0) as u32;
-            let g = c[1].max(0.0).min(255.0) as u32;
-            let b = c[2].max(0.0).min(255.0) as u32;
-            s3.screen_rgb.store((r << 16) | (g << 8) | b, Ordering::Relaxed);
-        }
-        std::thread::sleep(Duration::from_millis(40));
     });
 }
 
-/// Ekranin alt %strip_pct kismini kucultup renk ortalamasi alir.
-fn capture_strip(strip_pct: f64, vivid: f64, adapt: bool, vmin: f64, gamma: f64) -> Option<[f64; 3]> {
-    const W: i32 = 64;
-    const H: i32 = 8;
-    unsafe {
-        let sw = GetSystemMetrics(0);
-        let sh = GetSystemMetrics(1);
-        if sw <= 0 || sh <= 0 {
-            return None;
+#[derive(Clone, Copy, Debug)]
+struct LineAnalysis {
+    out_rgb: [f64; 3],
+    dom_rgb: [u8; 3],
+    level_pct: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColorBin {
+    count: u32,
+    sum_r: f64,
+    sum_g: f64,
+    sum_b: f64,
+}
+
+/// Secilen yatay cizgi (3 satirlik ince bant) uzerindeki EN FAZLA BULUNAN (baskin) rengi
+/// sifir heap tahsisli 112-kovali histogramla bulur ve sRGB dogrusallastirmali algisal parlaklik uygular.
+fn analyze_screen_line(
+    bgra: &[u8],
+    width: usize,
+    row_stride: usize,
+    height: usize,
+    vivid: f64,
+    adapt: bool,
+    vmin: f64,
+    gamma: f64,
+) -> LineAnalysis {
+    const HUE_BINS: usize = 36;
+    const VAL_TIERS: usize = 3;
+    let mut chrom = [ColorBin::default(); HUE_BINS * VAL_TIERS];
+    let mut achrom = [ColorBin::default(); 4];
+    let g_exp = gamma.clamp(1.0, 3.5);
+    let mut line_lin_sum = 0.0f64;
+    let mut total_px = 0.0f64;
+
+    if width == 0 || height == 0 || row_stride < width * 4 {
+        return LineAnalysis { out_rgb: [0.0; 3], dom_rgb: [0; 3], level_pct: 0 };
+    }
+
+    let x_step = (width / 160).max(1);
+    for y in 0..height {
+        let row_off = y * row_stride;
+        if row_off + width * 4 > bgra.len() {
+            break;
         }
-        let strip_h = (((sh as f64) * strip_pct / 100.0).max(8.0) as i32).min(sh);
-        let sy = sh - strip_h;
-        let screen = GetDC(null_mut());
-        if screen.is_null() {
-            return None;
-        }
-        let mem = CreateCompatibleDC(screen);
-        let bmp = CreateCompatibleBitmap(screen, W, H);
-        if mem.is_null() || bmp.is_null() {
-            if !bmp.is_null() {
-                DeleteObject(bmp);
+        let mut x = 0usize;
+        while x < width {
+            let p = row_off + x * 4;
+            let b = bgra[p] as f64;
+            let g = bgra[p + 1] as f64;
+            let r = bgra[p + 2] as f64;
+            let (h, s, v) = rgb_to_hsv([r, g, b]);
+            line_lin_sum += v.powf(g_exp);
+            total_px += 1.0;
+
+            if v < 0.04 || s < 0.12 {
+                let ab = if v < 0.08 {
+                    0
+                } else if v < 0.35 {
+                    1
+                } else if v < 0.75 {
+                    2
+                } else {
+                    3
+                };
+                achrom[ab].count += 1;
+                achrom[ab].sum_r += r;
+                achrom[ab].sum_g += g;
+                achrom[ab].sum_b += b;
+            } else {
+                let hb = ((h * HUE_BINS as f64).floor() as usize) % HUE_BINS;
+                let vt = if v < 0.35 {
+                    0
+                } else if v < 0.72 {
+                    1
+                } else {
+                    2
+                };
+                let idx = vt * HUE_BINS + hb;
+                chrom[idx].count += 1;
+                chrom[idx].sum_r += r;
+                chrom[idx].sum_g += g;
+                chrom[idx].sum_b += b;
             }
-            if !mem.is_null() {
-                DeleteDC(mem);
-            }
-            ReleaseDC(null_mut(), screen);
-            return None;
-        }
-        let old = SelectObject(mem, bmp);
-        SetStretchBltMode(mem, 4); // HALFTONE
-        let ok = StretchBlt(mem, 0, 0, W, H, screen, 0, sy, sw, strip_h, 0x40CC_0020);
-        SelectObject(mem, old);
-        let mut bi = BitmapInfo {
-            header: BitmapInfoHeader {
-                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
-                width: W,
-                height: -H,
-                planes: 1,
-                bitcount: 32,
-                compression: 0,
-                size_image: 0,
-                xppm: 0,
-                yppm: 0,
-                clr_used: 0,
-                clr_important: 0,
-            },
-            colors: [0],
-        };
-        let mut buf = vec![0u8; (W * H * 4) as usize];
-        let got = GetDIBits(
-            mem,
-            bmp,
-            0,
-            H as u32,
-            buf.as_mut_ptr() as *mut c_void,
-            &mut bi,
-            0,
-        );
-        DeleteObject(bmp);
-        DeleteDC(mem);
-        ReleaseDC(null_mut(), screen);
-        if ok == 0 || got == 0 {
-            return None;
-        }
-        let (mut sr, mut sg, mut sb, mut sw_) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
-        let mut lvl = 0.0f64;
-        let mut npx = 0.0f64;
-        for px in buf.chunks(4) {
-            let b = px[0] as f64;
-            let g = px[1] as f64;
-            let r = px[2] as f64;
-            let mx = r.max(g).max(b);
-            let mn = r.min(g).min(b);
-            let chroma = (mx - mn) / 255.0;
-            let w = 0.02 + chroma * (mx / 255.0);
-            sr += r * w;
-            sg += g * w;
-            sb += b * w;
-            sw_ += w;
-            lvl += (mx / 255.0).powf(gamma);
-            npx += 1.0;
-        }
-        if sw_ <= 0.0 {
-            return Some([0.0, 0.0, 0.0]);
-        }
-        let avg = [sr / sw_, sg / sw_, sb / sw_];
-        let (h, s, v) = rgb_to_hsv(avg);
-        if adapt {
-            // Parlaklik: seridin ortalama aydinligina gore. Siyah -> vmin, koyu bordo -> dusuk,
-            // acik/cirtlak renk -> tam parlaklik. Ton ve doygunluk renkli piksellerden gelir.
-            let level = clamp01(lvl / npx.max(1.0) * 1.6);
-            let vmin = clamp01(vmin);
-            Some(hsv(h, (s * vivid).min(1.0), vmin + (1.0 - vmin) * level))
-        } else {
-            Some(hsv(h, (s * vivid).min(1.0), (v * 1.25).min(1.0)))
+            x += x_step;
         }
     }
+
+    if total_px <= 0.0 {
+        return LineAnalysis { out_rgb: [0.0; 3], dom_rgb: [0; 3], level_pct: 0 };
+    }
+
+    // Dairesel +/-1 ton komsulugu ile en kalabalik kromatik renk kumesini bul (kirmizi 0/360 sinirini korur)
+    let mut best_score = 0.0f64;
+    let mut best_hb = 0usize;
+    let mut best_vt = 0usize;
+    for vt in 0..VAL_TIERS {
+        let base = vt * HUE_BINS;
+        for hb in 0..HUE_BINS {
+            let c0 = chrom[base + hb].count as f64;
+            if c0 == 0.0 {
+                continue;
+            }
+            let c_prev = chrom[base + (hb + HUE_BINS - 1) % HUE_BINS].count as f64;
+            let c_next = chrom[base + (hb + 1) % HUE_BINS].count as f64;
+            let sc = c0 + 0.4 * c_prev + 0.4 * c_next;
+            if sc > best_score {
+                best_score = sc;
+                best_hb = hb;
+                best_vt = vt;
+            }
+        }
+    }
+
+    let (mut chrom_cnt, mut cr, mut cg, mut cb) = (0u32, 0.0f64, 0.0f64, 0.0f64);
+    if best_score > 0.0 {
+        let base = best_vt * HUE_BINS;
+        for d in [HUE_BINS - 1, 0, 1] {
+            let b = chrom[base + (best_hb + d) % HUE_BINS];
+            chrom_cnt += b.count;
+            cr += b.sum_r;
+            cg += b.sum_g;
+            cb += b.sum_b;
+        }
+    }
+    let chrom_rgb = if chrom_cnt > 0 {
+        [cr / chrom_cnt as f64, cg / chrom_cnt as f64, cb / chrom_cnt as f64]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    // En kalabalik akromatik (siyah / gri / beyaz) kovayi bul
+    let mut best_ab = 0usize;
+    let mut achrom_cnt = 0u32;
+    for (idx, b) in achrom.iter().enumerate() {
+        if b.count > achrom_cnt {
+            achrom_cnt = b.count;
+            best_ab = idx;
+        }
+    }
+    let achrom_rgb = if achrom_cnt > 0 {
+        let b = achrom[best_ab];
+        [b.sum_r / b.count as f64, b.sum_g / b.count as f64, b.sum_b / b.count as f64]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+
+    // Cizgide en fazla bulunan rengi sec (siyah cerceve/letterbox %70'in altindaysa baskin renk one cikar)
+    let pick_chrom = chrom_cnt > 0
+        && (chrom_cnt >= achrom_cnt
+            || (best_ab == 0
+                && (chrom_cnt as f64) >= total_px * 0.25
+                && (achrom_cnt as f64) < total_px * 0.70));
+
+    let (win_rgb, win_is_achrom) = if pick_chrom {
+        (chrom_rgb, false)
+    } else {
+        (achrom_rgb, true)
+    };
+
+    let (h_win, s_win, win_v) = rgb_to_hsv(win_rgb);
+    let (h_use, s_use) = if win_is_achrom && best_ab == 0 && chrom_cnt > 0 {
+        // Siyah baskinsa bile hafif renk izi varsa gri yerine o tonu dusuk parlaklikta koru
+        let (hc, sc, _) = rgb_to_hsv(chrom_rgb);
+        (hc, (sc * vivid).min(1.0))
+    } else if win_is_achrom {
+        (h_win, s_win)
+    } else {
+        (h_win, (s_win * vivid).min(1.0))
+    };
+
+    let out_v = if adapt {
+        let win_lin = win_v.powf(g_exp);
+        let line_lin = clamp01(line_lin_sum / total_px);
+        let level = if win_v < 0.06 {
+            line_lin
+        } else {
+            clamp01(0.82 * win_lin + 0.18 * line_lin)
+        };
+        let vmin = clamp01(vmin);
+        vmin + (1.0 - vmin) * level
+    } else {
+        smoothstep(0.0, 0.06, win_v)
+    };
+
+    let out_rgb = hsv(h_use, s_use, out_v);
+    let dom_rgb = [c255(win_rgb[0]) as u8, c255(win_rgb[1]) as u8, c255(win_rgb[2]) as u8];
+    let level_pct = (out_v * 100.0).round().clamp(0.0, 100.0) as u32;
+    LineAnalysis { out_rgb, dom_rgb, level_pct }
+}
+
+fn line_band_y(sh: i32, strip_pct: f64) -> (i32, i32) {
+    let pct = strip_pct.clamp(1.0, 99.0);
+    let center_y = (((sh - 1).max(0) as f64) * (1.0 - pct / 100.0)).round() as i32;
+    let band_h = 3.min(sh.max(1));
+    let band_y = (center_y - 1).clamp(0, (sh - band_h).max(0));
+    (band_y, band_h)
+}
+
+/// GPU tabanli, sifir DWM bekleme maliyetli DXGI Desktop Duplication yakalayici (sadece 3 satir kopyalar).
+struct DxgiCapturer {
+    ctx: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+    dupl: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+    staging: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
+    sw: u32,
+    sh: u32,
+    band_h: u32,
+    last_band: Vec<u8>,
+}
+
+impl DxgiCapturer {
+    fn new() -> Option<DxgiCapturer> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+            D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+            D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput, IDXGIOutput1,
+        };
+
+        unsafe {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut chosen: Option<(IDXGIAdapter1, IDXGIOutput, u32, u32)> = None;
+
+            let mut ai = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(ai) {
+                ai += 1;
+                let mut oi = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(oi) {
+                    oi += 1;
+                    if let Ok(desc) = output.GetDesc() {
+                        if !desc.AttachedToDesktop.as_bool() {
+                            continue;
+                        }
+                        let r = desc.DesktopCoordinates;
+                        let w = (r.right - r.left).max(0) as u32;
+                        let h = (r.bottom - r.top).max(0) as u32;
+                        if w == 0 || h == 0 {
+                            continue;
+                        }
+                        let is_primary = r.left == 0 && r.top == 0;
+                        if is_primary {
+                            chosen = Some((adapter.clone(), output, w, h));
+                            break;
+                        } else if chosen.is_none() {
+                            chosen = Some((adapter.clone(), output, w, h));
+                        }
+                    }
+                }
+                if let Some((_, ref out, _, _)) = chosen {
+                    if let Ok(d) = out.GetDesc() {
+                        if d.DesktopCoordinates.left == 0 && d.DesktopCoordinates.top == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let (adapter, output, sw, sh) = chosen?;
+            let mut device: Option<ID3D11Device> = None;
+            let mut ctx: Option<ID3D11DeviceContext> = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                None,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )
+            .ok()?;
+
+            let device = device?;
+            let ctx = ctx?;
+            let output1: IDXGIOutput1 = output.cast().ok()?;
+            let dupl = output1.DuplicateOutput(&device).ok()?;
+
+            let band_h = 3u32.min(sh);
+            let tex_desc = D3D11_TEXTURE2D_DESC {
+                Width: sw,
+                Height: band_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut staging: Option<ID3D11Texture2D> = None;
+            device.CreateTexture2D(&tex_desc, None, Some(&mut staging)).ok()?;
+            let staging = staging?;
+
+            Some(DxgiCapturer {
+                ctx,
+                dupl,
+                staging,
+                sw,
+                sh,
+                band_h,
+                last_band: Vec::new(),
+            })
+        }
+    }
+
+    fn reanalyze_last(&self, vivid: f64, adapt: bool, vmin: f64, gamma: f64) -> Option<LineAnalysis> {
+        let w = self.sw as usize;
+        let h = self.band_h as usize;
+        if self.last_band.len() < w * h * 4 {
+            return None;
+        }
+        Some(analyze_screen_line(&self.last_band, w, w * 4, h, vivid, adapt, vmin, gamma))
+    }
+
+    fn capture_band(
+        &mut self,
+        strip_pct: f64,
+        vivid: f64,
+        adapt: bool,
+        vmin: f64,
+        gamma: f64,
+    ) -> Result<Option<LineAnalysis>, ()> {
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D11::{
+            ID3D11Texture2D, D3D11_BOX, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIResource,
+        };
+
+        unsafe {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut res: Option<IDXGIResource> = None;
+            match self.dupl.AcquireNextFrame(0, &mut info, &mut res) {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return Ok(None),
+                Err(_) => return Err(()),
+            }
+
+            let result = (|| -> Result<LineAnalysis, ()> {
+                let res = res.ok_or(())?;
+                let tex: ID3D11Texture2D = res.cast().map_err(|_| ())?;
+                let mut tdesc = Default::default();
+                tex.GetDesc(&mut tdesc);
+                if tdesc.Width != self.sw
+                    || tdesc.Height != self.sh
+                    || tdesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+                {
+                    return Err(());
+                }
+
+                let (band_y, band_h) = line_band_y(self.sh as i32, strip_pct);
+                let src_box = D3D11_BOX {
+                    left: 0,
+                    top: band_y as u32,
+                    front: 0,
+                    right: self.sw,
+                    bottom: (band_y + band_h) as u32,
+                    back: 1,
+                };
+                self.ctx.CopySubresourceRegion(&self.staging, 0, 0, 0, 0, &tex, 0, Some(&src_box));
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                self.ctx
+                    .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .map_err(|_| ())?;
+
+                let w = self.sw as usize;
+                let h = band_h as usize;
+                let pitch = mapped.RowPitch as usize;
+                let total_bytes = pitch * h;
+                let slice = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
+                let analysis = analyze_screen_line(slice, w, pitch, h, vivid, adapt, vmin, gamma);
+
+                // Ayar degisikliklerinde yeniden analiz icin kucuk 3 satirlik son bandi sakla
+                self.last_band.resize(w * h * 4, 0);
+                for row in 0..h {
+                    let src_row = &slice[row * pitch..row * pitch + w * 4];
+                    let dst_row = &mut self.last_band[row * w * 4..(row + 1) * w * 4];
+                    dst_row.copy_from_slice(src_row);
+                }
+
+                self.ctx.Unmap(&self.staging, 0);
+                Ok(analysis)
+            })();
+
+            let _ = self.dupl.ReleaseFrame();
+            result.map(Some)
+        }
+    }
+}
+
+/// Kalici GDI yedek yakalayici: her karede handle olusturmaz ve HALFTONE kullanmaz (sadece 3 satir BitBlt).
+struct GdiLineCapturer {
+    sw: i32,
+    band_h: i32,
+    mem_dc: *mut c_void,
+    bmp: *mut c_void,
+    old_obj: *mut c_void,
+    buf: Vec<u8>,
+}
+
+impl GdiLineCapturer {
+    fn new() -> GdiLineCapturer {
+        GdiLineCapturer {
+            sw: 0,
+            band_h: 3,
+            mem_dc: null_mut(),
+            bmp: null_mut(),
+            old_obj: null_mut(),
+            buf: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        unsafe {
+            if !self.mem_dc.is_null() {
+                if !self.old_obj.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                    self.old_obj = null_mut();
+                }
+                if !self.bmp.is_null() {
+                    DeleteObject(self.bmp);
+                    self.bmp = null_mut();
+                }
+                DeleteDC(self.mem_dc);
+                self.mem_dc = null_mut();
+            }
+        }
+        self.sw = 0;
+    }
+
+    fn capture_band(
+        &mut self,
+        strip_pct: f64,
+        vivid: f64,
+        adapt: bool,
+        vmin: f64,
+        gamma: f64,
+    ) -> Option<LineAnalysis> {
+        unsafe {
+            let sw = GetSystemMetrics(0);
+            let sh = GetSystemMetrics(1);
+            if sw <= 0 || sh <= 0 {
+                return None;
+            }
+            let (band_y, band_h) = line_band_y(sh, strip_pct);
+            let screen = GetDC(null_mut());
+            if screen.is_null() {
+                return None;
+            }
+
+            if self.sw != sw || self.band_h != band_h || self.mem_dc.is_null() || self.bmp.is_null() {
+                self.reset();
+                let mem = CreateCompatibleDC(screen);
+                let bmp = CreateCompatibleBitmap(screen, sw, band_h);
+                if mem.is_null() || bmp.is_null() {
+                    if !bmp.is_null() {
+                        DeleteObject(bmp);
+                    }
+                    if !mem.is_null() {
+                        DeleteDC(mem);
+                    }
+                    ReleaseDC(null_mut(), screen);
+                    return None;
+                }
+                let old = SelectObject(mem, bmp);
+                self.mem_dc = mem;
+                self.bmp = bmp;
+                self.old_obj = old;
+                self.sw = sw;
+                self.band_h = band_h;
+                self.buf.resize((sw * band_h * 4) as usize, 0);
+            }
+
+            let ok = BitBlt(self.mem_dc, 0, 0, sw, band_h, screen, 0, band_y, 0x00CC_0020);
+            ReleaseDC(null_mut(), screen);
+            if ok == 0 {
+                return None;
+            }
+
+            let mut bi = BitmapInfo {
+                header: BitmapInfoHeader {
+                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    width: sw,
+                    height: -band_h,
+                    planes: 1,
+                    bitcount: 32,
+                    compression: 0,
+                    size_image: 0,
+                    xppm: 0,
+                    yppm: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                colors: [0],
+            };
+            let got = GetDIBits(
+                self.mem_dc,
+                self.bmp,
+                0,
+                band_h as u32,
+                self.buf.as_mut_ptr() as *mut c_void,
+                &mut bi,
+                0,
+            );
+            if got == 0 {
+                return None;
+            }
+            Some(analyze_screen_line(
+                &self.buf,
+                sw as usize,
+                (sw * 4) as usize,
+                band_h as usize,
+                vivid,
+                adapt,
+                vmin,
+                gamma,
+            ))
+        }
+    }
+}
+
+impl Drop for GdiLineCapturer {
+    fn drop(&mut self) {
+        self.reset();
+    }
+}
+
+// ============================================================================
+//  Ekranda Secilen Cizgi Gostergesi (WDA_EXCLUDEFROMCAPTURE + tiklama gecirgen)
+// ============================================================================
+
+static OVERLAY_PCT_X10: AtomicU32 = AtomicU32::new(120);
+static OVERLAY_DOM_RGB: AtomicU32 = AtomicU32::new(0);
+
+fn spawn_overlay_thread(sens: Arc<Sensors>, quit: Arc<AtomicBool>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreateSolidBrush, DeleteObject as GdiDeleteObject, EndPaint, FillRect,
+            InvalidateRect, SetBkMode, SetTextColor, TextOutW, PAINTSTRUCT, TRANSPARENT,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos,
+            ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA,
+            LWA_COLORKEY, MSG, PM_REMOVE, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE,
+            WDA_EXCLUDEFROMCAPTURE, WM_ERASEBKGND, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        };
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                WM_ERASEBKGND => LRESULT(1),
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    let w = ps.rcPaint.right.max(GetSystemMetrics(0));
+
+                    // Tamamen saydam arkaplan (magenta colorkey)
+                    let key_brush = CreateSolidBrush(COLORREF(0x00FF_00FF));
+                    let full = RECT { left: 0, top: 0, right: w, bottom: 24 };
+                    FillRect(hdc, &full, key_brush);
+                    let _ = GdiDeleteObject(key_brush);
+
+                    // Kontrastli ince koyu cerceve + parlak camgobegi cizgi (tam ortada y=11..12)
+                    let dark_brush = CreateSolidBrush(COLORREF(0x0018_1210));
+                    FillRect(hdc, &RECT { left: 0, top: 9, right: w, bottom: 15 }, dark_brush);
+                    let cyan_brush = CreateSolidBrush(COLORREF(0x00FF_E600)); // BGR: R=0, G=230, B=255
+                    FillRect(hdc, &RECT { left: 0, top: 11, right: w, bottom: 13 }, cyan_brush);
+                    let _ = GdiDeleteObject(cyan_brush);
+
+                    // Sol ustte kucuk bilgi kutusu + canli baskin renk ornegi
+                    let pill = RECT { left: 10, top: 2, right: 154, bottom: 22 };
+                    FillRect(hdc, &pill, dark_brush);
+                    let _ = GdiDeleteObject(dark_brush);
+
+                    let dom = OVERLAY_DOM_RGB.load(Ordering::Relaxed);
+                    let dr = (dom >> 16) & 0xFF;
+                    let dg = (dom >> 8) & 0xFF;
+                    let db = dom & 0xFF;
+                    // Colorkey cakismasini onle (255,0,255 -> 254,0,255)
+                    let dr_safe = if dr == 255 && dg == 0 && db == 255 { 254 } else { dr };
+                    let sw_color = COLORREF((db << 16) | (dg << 8) | dr_safe);
+                    let sw_brush = CreateSolidBrush(sw_color);
+                    FillRect(hdc, &RECT { left: 15, top: 5, right: 29, bottom: 19 }, sw_brush);
+                    let _ = GdiDeleteObject(sw_brush);
+
+                    let pct = OVERLAY_PCT_X10.load(Ordering::Relaxed) as f64 / 10.0;
+                    let label = format!("Alttan %{:.0}", pct);
+                    let wlbl: Vec<u16> = label.encode_utf16().collect();
+                    SetBkMode(hdc, TRANSPARENT);
+                    SetTextColor(hdc, COLORREF(0x00FF_FFFF));
+                    let _ = TextOutW(hdc, 36, 4, &wlbl);
+
+                    let _ = EndPaint(hwnd, &ps);
+                    LRESULT(0)
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+
+        unsafe {
+            let hinst = match GetModuleHandleW(None) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let cls_w = wide("TulparLineOverlayClass");
+            let wc = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let sw = GetSystemMetrics(0).max(800);
+            let title_w = wide("Tulpar Line Guide");
+            let hwnd = match CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_NOACTIVATE,
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                sw,
+                24,
+                None,
+                None,
+                hinst,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+
+            // Ekran yakalamadan (hem DXGI hem GDI) tamamen gizle ki kendi cizgimizi olcmeyelim!
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0x00FF_00FF), 235, LWA_COLORKEY | LWA_ALPHA);
+
+            let mut shown = false;
+            let mut last_y = -9999i32;
+            let mut last_sw = sw;
+            let mut last_dom = u32::MAX;
+            let mut last_pct_x10 = u32::MAX;
+
+            while !quit.load(Ordering::Relaxed) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let want = sens.screen_show_line.load(Ordering::Relaxed)
+                    && sens.screen_on.load(Ordering::Relaxed);
+                if want {
+                    let cur_sw = GetSystemMetrics(0).max(800);
+                    let cur_sh = GetSystemMetrics(1).max(200);
+                    let pct = u2f(sens.screen_strip.load(Ordering::Relaxed)).clamp(1.0, 99.0);
+                    let center_y = (((cur_sh - 1) as f64) * (1.0 - pct / 100.0)).round() as i32;
+                    let win_y = (center_y - 12).clamp(0, (cur_sh - 24).max(0));
+                    let pct_x10 = (pct * 10.0).round() as u32;
+                    let dom = sens.screen_dom_rgb.load(Ordering::Relaxed);
+
+                    let mut need_paint = false;
+                    if win_y != last_y || cur_sw != last_sw {
+                        let flags = if cur_sw != last_sw {
+                            SWP_NOACTIVATE
+                        } else {
+                            SWP_NOACTIVATE | SWP_NOSIZE
+                        };
+                        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, win_y, cur_sw, 24, flags);
+                        last_y = win_y;
+                        last_sw = cur_sw;
+                        need_paint = true;
+                    }
+                    if pct_x10 != last_pct_x10 {
+                        OVERLAY_PCT_X10.store(pct_x10, Ordering::Relaxed);
+                        last_pct_x10 = pct_x10;
+                        need_paint = true;
+                    }
+                    if dom != last_dom {
+                        OVERLAY_DOM_RGB.store(dom, Ordering::Relaxed);
+                        last_dom = dom;
+                        need_paint = true;
+                    }
+                    if !shown {
+                        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        shown = true;
+                        need_paint = true;
+                    }
+                    if need_paint {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                    std::thread::sleep(Duration::from_millis(33));
+                } else {
+                    if shown {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                        shown = false;
+                    }
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+
+            let _ = DestroyWindow(hwnd);
+        }
+    })
+}
+
+// ============================================================================
+//  Bildirim Alani (System Tray) ve Simge Durumuna Kucultunce Gizleme
+// ============================================================================
+
+const WM_TRAY_ICON: u32 = 0x8000 + 1; // WM_APP + 1
+static TRAY_CMD: AtomicU32 = AtomicU32::new(0);
+static TRAY_TASKBAR_MSG: AtomicU32 = AtomicU32::new(0);
+
+fn create_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    use windows::Win32::Foundation::TRUE;
+    use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject as GdiDeleteObject};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+
+    const S: usize = 16;
+    let mut bgra = vec![0u8; S * S * 4];
+    for y in 0..S {
+        for x in 0..S {
+            let idx = (y * S + x) * 4;
+            let border = x == 0 || y == 0 || x == S - 1 || y == S - 1;
+            let key_row1 = (4..=6).contains(&y) && (2..=13).contains(&x) && (x % 3 != 1);
+            let key_row2 = (8..=10).contains(&y) && (2..=13).contains(&x) && (x % 3 != 2);
+            let spacebar = (12..=13).contains(&y) && (4..=11).contains(&x);
+            let (r, g, b, a) = if border {
+                (70u8, 175u8, 255u8, 255u8)
+            } else if key_row1 {
+                (100, 230, 255, 255)
+            } else if key_row2 {
+                (235, 110, 255, 255)
+            } else if spacebar {
+                (255, 255, 255, 255)
+            } else {
+                (18, 20, 30, 255)
+            };
+            bgra[idx] = b;
+            bgra[idx + 1] = g;
+            bgra[idx + 2] = r;
+            bgra[idx + 3] = a;
+        }
+    }
+    let mask = vec![0u8; (S / 8) * S];
+    unsafe {
+        let color_bmp = CreateBitmap(S as i32, S as i32, 1, 32, Some(bgra.as_ptr() as *const c_void));
+        let mask_bmp = CreateBitmap(S as i32, S as i32, 1, 1, Some(mask.as_ptr() as *const c_void));
+        if color_bmp.0.is_null() || mask_bmp.0.is_null() {
+            if !color_bmp.0.is_null() {
+                let _ = GdiDeleteObject(color_bmp);
+            }
+            if !mask_bmp.0.is_null() {
+                let _ = GdiDeleteObject(mask_bmp);
+            }
+            return None;
+        }
+        let info = ICONINFO {
+            fIcon: TRUE,
+            xHotspot: 0,
+            yHotspot: 0,
+            hbmMask: mask_bmp,
+            hbmColor: color_bmp,
+        };
+        let icon = CreateIconIndirect(&info).ok();
+        let _ = GdiDeleteObject(color_bmp);
+        let _ = GdiDeleteObject(mask_bmp);
+        icon
+    }
+}
+
+fn find_main_window(target_pid: u32) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId,
+    };
+
+    struct Search {
+        pid: u32,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = &mut *(lparam.0 as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == st.pid {
+            let mut buf = [0u16; 128];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                let title = String::from_utf16_lossy(&buf[..len as usize]);
+                if title == "Tulpar LED Studio" {
+                    st.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut s = Search { pid: target_pid, found: None };
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut Search as isize));
+    }
+    s.found
+}
+
+fn spawn_tray_thread(
+    shared: Arc<Mutex<Settings>>,
+    sens: Arc<Sensors>,
+    quit: Arc<AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        use windows::core::PCWSTR;
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+            DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, IsIconic, IsWindow,
+            IsWindowVisible, LoadIconW, PeekMessageW, PostMessageW, RegisterClassW,
+            RegisterWindowMessageW, SetForegroundWindow, SetMenuDefaultItem, ShowWindow,
+            TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
+            MSG, PM_REMOVE, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
+            TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_CLOSE, WM_CONTEXTMENU, WM_LBUTTONDBLCLK,
+            WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_POPUP,
+        };
+
+        unsafe extern "system" fn tray_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            let tb_msg = TRAY_TASKBAR_MSG.load(Ordering::Relaxed);
+            if tb_msg != 0 && msg == tb_msg {
+                TRAY_CMD.store(4, Ordering::Release);
+                return LRESULT(0);
+            }
+            if msg == WM_TRAY_ICON {
+                let ev = (lparam.0 & 0xFFFF) as u32;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    TRAY_CMD.store(1, Ordering::Release);
+                    return LRESULT(0);
+                } else if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
+                    if let Ok(menu) = CreatePopupMenu() {
+                        let s_show = wide("Pencereyi Göster");
+                        let s_toggle = wide("Işığı Aç / Kapat");
+                        let s_exit = wide("Çıkış");
+                        let _ = AppendMenuW(menu, MF_STRING, 1001, PCWSTR(s_show.as_ptr()));
+                        let _ = AppendMenuW(menu, MF_STRING, 1002, PCWSTR(s_toggle.as_ptr()));
+                        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
+                        let _ = AppendMenuW(menu, MF_STRING, 1003, PCWSTR(s_exit.as_ptr()));
+                        let _ = SetMenuDefaultItem(menu, 1001, 0);
+
+                        let _ = SetForegroundWindow(hwnd);
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let chosen = TrackPopupMenu(
+                            menu,
+                            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                            pt.x,
+                            pt.y,
+                            0,
+                            hwnd,
+                            None,
+                        );
+                        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+                        let _ = DestroyMenu(menu);
+                        match chosen.0 {
+                            1001 => TRAY_CMD.store(1, Ordering::Release),
+                            1002 => TRAY_CMD.store(2, Ordering::Release),
+                            1003 => TRAY_CMD.store(3, Ordering::Release),
+                            _ => {}
+                        }
+                    }
+                    return LRESULT(0);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let hinst = match GetModuleHandleW(None) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+            let tb_w = wide("TaskbarCreated");
+            TRAY_TASKBAR_MSG.store(RegisterWindowMessageW(PCWSTR(tb_w.as_ptr())), Ordering::Relaxed);
+
+            let cls_w = wide("TulparTrayHostClass");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(tray_wnd_proc),
+                hInstance: hinst.into(),
+                lpszClassName: PCWSTR(cls_w.as_ptr()),
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+
+            let title_w = wide("TulparTrayHost");
+            let tray_hwnd = match CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(cls_w.as_ptr()),
+                PCWSTR(title_w.as_ptr()),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                hinst,
+                None,
+            ) {
+                Ok(h) => h,
+                Err(_) => return,
+            };
+
+            let custom_icon = create_tray_icon();
+            let hicon: HICON = custom_icon
+                .or_else(|| LoadIconW(None, IDI_APPLICATION).ok())
+                .unwrap_or_default();
+
+            let mut tip = [0u16; 128];
+            let tip_w = wide("Tulpar LED Studio (Göster / Gizle)");
+            let n = tip_w.len().min(tip.len());
+            tip[..n].copy_from_slice(&tip_w[..n]);
+
+            let nid = NOTIFYICONDATAW {
+                cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                hWnd: tray_hwnd,
+                uID: 1,
+                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                uCallbackMessage: WM_TRAY_ICON,
+                hIcon: hicon,
+                szTip: tip,
+                ..Default::default()
+            };
+            let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+            let my_pid = GetCurrentProcessId();
+            let mut main_hwnd: Option<HWND> = None;
+            let mut restore_cooldown = Instant::now();
+
+            while !quit.load(Ordering::Relaxed) {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, tray_hwnd, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                if main_hwnd.map(|h| !IsWindow(h).as_bool()).unwrap_or(true) {
+                    main_hwnd = find_main_window(my_pid);
+                }
+
+                match TRAY_CMD.swap(0, Ordering::AcqRel) {
+                    1 => {
+                        if let Some(mh) = main_hwnd {
+                            restore_cooldown = Instant::now() + Duration::from_millis(600);
+                            let _ = ShowWindow(mh, SW_RESTORE);
+                            let _ = ShowWindow(mh, SW_SHOW);
+                            let _ = SetForegroundWindow(mh);
+                        }
+                    }
+                    2 => {
+                        if let Ok(mut guard) = shared.lock() {
+                            guard.on = !guard.on;
+                        }
+                        sens.tray_toggle_nonce.fetch_add(1, Ordering::Relaxed);
+                    }
+                    3 => {
+                        if let Some(mh) = main_hwnd {
+                            let _ = PostMessageW(mh, WM_CLOSE, WPARAM(0), LPARAM(0));
+                        } else {
+                            quit.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    4 => {
+                        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+                    }
+                    _ => {}
+                }
+
+                // Simge durumuna kucultulunce gorev cubugundan tamamen gizle (bildirim alaninda kalir)
+                if let Some(mh) = main_hwnd {
+                    if IsWindowVisible(mh).as_bool()
+                        && IsIconic(mh).as_bool()
+                        && Instant::now() >= restore_cooldown
+                    {
+                        let _ = ShowWindow(mh, SW_HIDE);
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(60));
+            }
+
+            let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            let _ = DestroyWindow(tray_hwnd);
+            if let Some(ic) = custom_icon {
+                let _ = DestroyIcon(ic);
+            }
+        }
+    })
 }
 
 /// Sistem sesini (loopback) dinleyip seviye ve bas enerjisi uretir.
@@ -1355,474 +2335,6 @@ fn start_audio(sens: Arc<Sensors>) {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
             }
-        }
-    });
-}
-
-// ============================================================================
-//  Performans altyapisi & ThrottleStop Tarzi Kontrol
-// ============================================================================
-
-/// DCHU salt-okuma: GetDCHU_Data_Integer
-type GetDataIntFn = unsafe extern "C" fn(i32, *mut i32) -> i32;
-/// DCHU yazma: SetDCHU_Data
-type SetDataIntFn = unsafe extern "C" fn(i32, *const u8, i32) -> i32;
-/// AppSettings yazma: WriteAppSettings (FnKey ve CC40 ayar senkronizasyonu)
-type WriteAppFn = unsafe extern "C" fn(i32, i32, i32, *const u8) -> i32;
-
-fn load_dchu_get(dll_path: &str) -> Option<GetDataIntFn> {
-    unsafe {
-        let w = wide(dll_path);
-        let h = LoadLibraryW(w.as_ptr());
-        if h.is_null() { return None; }
-        let p = GetProcAddress(h, b"GetDCHU_Data_Integer\0".as_ptr());
-        if p.is_null() { return None; }
-        Some(std::mem::transmute::<*mut c_void, GetDataIntFn>(p))
-    }
-}
-
-fn load_dchu_set(dll_path: &str) -> Option<SetDataIntFn> {
-    unsafe {
-        let w = wide(dll_path);
-        let h = LoadLibraryW(w.as_ptr());
-        if h.is_null() { return None; }
-        let p = GetProcAddress(h, b"SetDCHU_Data\0".as_ptr());
-        if p.is_null() { return None; }
-        Some(std::mem::transmute::<*mut c_void, SetDataIntFn>(p))
-    }
-}
-
-fn load_dchu_app_write(dll_path: &str) -> Option<WriteAppFn> {
-    unsafe {
-        let w = wide(dll_path);
-        let h = LoadLibraryW(w.as_ptr());
-        if h.is_null() { return None; }
-        let p = GetProcAddress(h, b"WriteAppSettings\0".as_ptr());
-        if p.is_null() { return None; }
-        Some(std::mem::transmute::<*mut c_void, WriteAppFn>(p))
-    }
-}
-
-/// DCHU oku: InsydeDCHU.dll başarıda r'ye doğrudan okunan değeri döner (0 değil).
-/// Hata kodu: -2147483646 (0x80000002).
-fn dchu_read(f: GetDataIntFn, cmd: i32) -> Option<i32> {
-    let mut v: i32 = 0;
-    let r = unsafe { f(cmd, &mut v) };
-    let val = if v != 0 { v } else { r };
-    if val != -2147483646i32 && val != 0 {
-        Some(val)
-    } else {
-        None
-    }
-}
-
-#[allow(dead_code)]
-fn dchu_send_u32(f: SetDataIntFn, cmd: i32, val: u32) -> bool {
-    let bytes = val.to_le_bytes();
-    let r = unsafe { f(cmd, bytes.as_ptr(), 4) };
-    r >= 0
-}
-
-/// Kullanıcının masaüstündeki tstudio klasörünü bul
-fn find_tstudio_dir() -> Option<std::path::PathBuf> {
-    let up = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\aliha".to_string());
-    let p = std::path::PathBuf::from(up).join("Desktop").join("tstudio");
-    if p.exists() { Some(p) } else { None }
-}
-
-/// ControlGPU.exe'nin yolunu bul (öncelik Masaüstü tstudio klasöründe)
-fn find_control_gpu_exe() -> Option<String> {
-    if let Some(dir) = find_tstudio_dir() {
-        let p1 = dir.join("ControlGPU.exe");
-        if p1.exists() { return Some(p1.to_string_lossy().to_string()); }
-        let p2 = dir.join("FnKey").join("CC40").join("ControlGPU.exe");
-        if p2.exists() { return Some(p2.to_string_lossy().to_string()); }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let p = dir.join("ControlGPU.exe");
-            if p.exists() { return Some(p.to_string_lossy().to_string()); }
-        }
-    }
-    find_cc40_fnkey_path().map(|p| format!("{}\\ControlGPU.exe", p))
-}
-
-/// cc30wk.exe'nin yolunu bul
-fn find_cc30wk_exe() -> Option<String> {
-    if let Some(dir) = find_tstudio_dir() {
-        let p = dir.join("FnKey").join("cc30wk.exe");
-        if p.exists() { return Some(p.to_string_lossy().to_string()); }
-    }
-    find_cc40_fnkey_path().map(|p| format!("{}\\cc30wk.exe", p))
-}
-
-/// Windows Güç Yönetimi üzerinden CPU Throttle & Turbo Boost kontrolü
-fn apply_cpu_throttle(max_percent: u32) {
-    let val_str = format!("{}", max_percent.min(100).max(50));
-    let _ = std::process::Command::new("powercfg")
-        .args(["/setacvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "PROCTHROTTLEMAX", &val_str])
-        .creation_flags(0x0800_0000)
-        .status();
-    let _ = std::process::Command::new("powercfg")
-        .args(["/setdcvalueindex", "SCHEME_CURRENT", "SUB_PROCESSOR", "PROCTHROTTLEMAX", &val_str])
-        .creation_flags(0x0800_0000)
-        .status();
-    let _ = std::process::Command::new("powercfg")
-        .args(["/setactive", "SCHEME_CURRENT"])
-        .creation_flags(0x0800_0000)
-        .status();
-}
-
-/// cc30wk.exe ile CC40 güç modunu çağır
-fn trigger_cc30wk_mode(mode_val: u32) {
-    if let Some(exe) = find_cc30wk_exe() {
-        let _ = std::process::Command::new(&exe)
-            .args(["0x0013", &format!("{}", mode_val)])
-            .creation_flags(0x0800_0000)
-            .status();
-    }
-}
-
-/// GPU frekans offseti (Core & Memory OC/UV) uygula (ControlGPU.exe)
-fn apply_gpu_offset(core_mhz: i16, mem_mhz: i16) {
-    if let Some(exe) = find_control_gpu_exe() {
-        let work_dir = std::path::Path::new(&exe).parent().map(|p| p.to_path_buf());
-        let mut cmd = std::process::Command::new(&exe);
-        // ControlGPU.exe argümanları iki nokta (:) ile ayrıştırır (Program.cs: args[0].Split(':'))
-        cmd.arg(format!("set_increment:0:{}:{}", core_mhz, mem_mhz))
-           .creation_flags(0x0800_0000);
-        if let Some(w) = work_dir {
-            cmd.current_dir(w);
-        }
-        let _ = cmd.status();
-    }
-}
-
-/// GPU Thermal Limit ayarla (65C - 87C)
-fn apply_gpu_thermal_limit(limit_c: i16) {
-    if let Some(exe) = find_control_gpu_exe() {
-        let work_dir = std::path::Path::new(&exe).parent().map(|p| p.to_path_buf());
-        let mut cmd = std::process::Command::new(&exe);
-        // ControlGPU.exe argümanları iki nokta (:) ile ayrıştırır (Program.cs: args[0].Split(':'))
-        cmd.arg(format!("STL:{}", limit_c))
-           .creation_flags(0x0800_0000);
-        if let Some(w) = work_dir {
-            cmd.current_dir(w);
-        }
-        let _ = cmd.status();
-    }
-}
-
-/// Performans sekmesi için paylaşılan durum
-struct PerfState {
-    // Sensörler (DCHU EC)
-    cpu_temp:     AtomicI32,
-    gpu_temp_hw:  AtomicI32,
-    cpu_fan_duty: AtomicI32,
-    gpu_fan_duty: AtomicI32,
-    fan_cpu_rpm:  AtomicI32,
-    fan_gpu_rpm:  AtomicI32,
-    charge_raw:   AtomicI32,
-    sensor_ok:    AtomicBool,
-    last_read_ms: AtomicU64,
-
-    // Güncel Aktif Ayarlar
-    active_preset:  AtomicU8, // 0=Perf, 1=Ent, 2=Quiet, 3=Save, 255=Custom
-    cpu_max_pct:    AtomicU32, // 50 .. 100
-    turbo_enabled:  AtomicBool,
-    gpu_core_oc:    AtomicI32, // MHz (-200 .. +200)
-    gpu_mem_oc:     AtomicI32, // MHz (-500 .. +500)
-    gpu_temp_limit: AtomicI32, // 65 .. 87 C
-
-    // Fan Ayarları
-    fan_mode:       AtomicU8,  // 0 = Otomatik, 1 = Turbo %100, 2 = Manuel %
-    fan_manual_pct: AtomicU32, // %30 .. %100
-
-    // Fan basina kontrol (fan_mode == 2 iken kullanilir)
-    fan1_pct: AtomicU32, // CPU fani %20..100
-    fan2_pct: AtomicU32, // GPU fani %20..100
-    fan_last_rc: AtomicI32,
-
-    // Gercek CPU frekansi (MHz) ve onbellekli bulunma bayraklari
-    cpu_mhz: AtomicU32,
-    tstudio_found: AtomicBool,
-    gpu_found: AtomicBool,
-
-    // Emir kuyruğu
-    apply_req: AtomicBool,
-    fan_req: AtomicBool,
-    apply_at_ms: AtomicU64,
-}
-
-impl PerfState {
-    fn new() -> PerfState {
-        PerfState {
-            cpu_temp:     AtomicI32::new(-1),
-            gpu_temp_hw:  AtomicI32::new(-1),
-            cpu_fan_duty: AtomicI32::new(-1),
-            gpu_fan_duty: AtomicI32::new(-1),
-            fan_cpu_rpm:  AtomicI32::new(-1),
-            fan_gpu_rpm:  AtomicI32::new(-1),
-            charge_raw:   AtomicI32::new(-1),
-            sensor_ok:    AtomicBool::new(false),
-            last_read_ms: AtomicU64::new(0),
-
-            active_preset:  AtomicU8::new(0),
-            cpu_max_pct:    AtomicU32::new(100),
-            turbo_enabled:  AtomicBool::new(true),
-            gpu_core_oc:    AtomicI32::new(0),
-            gpu_mem_oc:     AtomicI32::new(0),
-            gpu_temp_limit: AtomicI32::new(86),
-
-            fan_mode:       AtomicU8::new(0),
-            fan_manual_pct: AtomicU32::new(70),
-
-            fan1_pct: AtomicU32::new(60),
-            fan2_pct: AtomicU32::new(60),
-            fan_last_rc: AtomicI32::new(i32::MIN),
-
-            cpu_mhz: AtomicU32::new(0),
-            tstudio_found: AtomicBool::new(false),
-            gpu_found: AtomicBool::new(false),
-
-            apply_req: AtomicBool::new(false),
-            fan_req: AtomicBool::new(false),
-            apply_at_ms: AtomicU64::new(0),
-        }
-    }
-}
-
-/// CC40 kurulum yolunu bul
-fn find_cc40_fnkey_path() -> Option<String> {
-    static CACHE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(find_cc40_fnkey_path_uncached).clone()
-}
-
-fn find_cc40_fnkey_path_uncached() -> Option<String> {
-    let known = "C:\\Program Files\\WindowsApps\\CLEVOCO.FnhotkeysandOSD_7.101.0.0_x64__6h6z29zh29qx0\\FnKey";
-    if std::path::Path::new(known).join("ControlGPU.exe").exists() {
-        return Some(known.to_string());
-    }
-    if let Ok(entries) = std::fs::read_dir("C:\\Program Files\\WindowsApps") {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let n = name.to_string_lossy();
-            if n.starts_with("CLEVOCO.") && n.contains("Fnhot") {
-                let p = e.path().join("FnKey");
-                if p.join("ControlGPU.exe").exists() {
-                    return Some(p.to_string_lossy().to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
-// ---------------------------------------------------------------------------
-//  Fan yazma (EC): CC40 ve FnKey.exe ile tam senkronize protokol
-//  - SetDCHU_Data(121, 4 bayt: [data0, data1, data2, sub])
-//  - WriteAppSettings(4, offset, len, &val): FnKey'in ayarı ezmesini engeller,
-//    FnKey ile çatışmadan ve FnKey'i kapatmadan (hotkey'ler korunarak) çalışır!
-// ---------------------------------------------------------------------------
-
-fn setwmi4(sd: SetDataIntFn, cmd: i32, sub: u8, data: u32) -> i32 {
-    let mut b = [0u8; 4];
-    let d = data.to_le_bytes();
-    b[0] = d[0];
-    b[1] = d[1];
-    b[2] = d[2];
-    b[3] = sub;
-    unsafe { sd(cmd, b.as_ptr(), 4) }
-}
-
-fn fan_apply(sf: SetDataIntFn, wf: Option<WriteAppFn>, perf: &PerfState) -> i32 {
-    let mode = perf.fan_mode.load(Ordering::Relaxed);
-    let v0 = 0u8;
-    let v1 = 1u8;
-    match mode {
-        0 => {
-            // Otomatik mod: FnKey ve CC40 uyumlu
-            if let Some(wa) = wf {
-                unsafe {
-                    wa(4, 9, 1, &v0); // 1033 = 0 (Turbo fan kapalı)
-                    wa(4, 5, 1, &v0); // 1029 = 0 (Otomatik mod)
-                }
-            }
-            let r1 = setwmi4(sf, 121, 1, 0);
-            let r2 = setwmi4(sf, 121, 34, 1);
-            if r2 >= 0 { r2 } else { r1 }
-        }
-        1 => {
-            // Turbo %100 fan (Maksimum Hız): FnKey korumalı (FnKey geri ezmez!)
-            if let Some(wa) = wf {
-                unsafe {
-                    wa(4, 9, 1, &v1); // 1033 = 1 (Turbo fan açık)
-                    wa(4, 5, 1, &v0); // 1029 = 0
-                }
-            }
-            setwmi4(sf, 121, 1, 8) // Mode 8 = Turbo Fan
-        }
-        _ => {
-            // Manuel % slider modu (20..100):
-            let pct = perf.fan_manual_pct.load(Ordering::Relaxed).clamp(20, 100);
-            let duty = ((pct as f64 / 100.0) * 255.0).round() as u32;
-            let pct_byte = pct as u8;
-            let mode6 = 6u8; // custom mode
-            if let Some(wa) = wf {
-                unsafe {
-                    wa(4, 5, 1, &mode6);    // 1029 = 6 (Custom)
-                    wa(4, 7, 1, &pct_byte); // 1031 = %
-                    wa(4, 9, 1, &v0);       // 1033 = 0
-                }
-            }
-            setwmi4(sf, 121, 14, duty) // sub 14 = Set Fan Duty
-        }
-    }
-}
-
-/// Agir isler (powercfg, ControlGPU, cc30wk) AYRI thread'de: sensor/fan dongusunu bloklamaz,
-/// slider surukleme bitene kadar (400 ms) beklenir ve sadece DEGISEN ayar uygulanir.
-fn spawn_apply_thread(perf: Arc<PerfState>, epoch: Instant) {
-    std::thread::spawn(move || {
-        let mut last_preset: Option<u8> = None;
-        let mut last_cpu: Option<u32> = None;
-        let mut last_gpu: Option<(i16, i16)> = None;
-        let mut last_tlim: Option<i16> = None;
-        loop {
-            std::thread::sleep(Duration::from_millis(100));
-            if !perf.apply_req.load(Ordering::Relaxed) {
-                continue;
-            }
-            let now = epoch.elapsed().as_millis() as u64;
-            if now < perf.apply_at_ms.load(Ordering::Relaxed) {
-                continue;
-            }
-            perf.apply_req.store(false, Ordering::Relaxed);
-
-            let preset = perf.active_preset.load(Ordering::Relaxed);
-            if last_preset != Some(preset) {
-                if preset == 0 {
-                    trigger_cc30wk_mode(0);
-                } else if preset == 2 || preset == 3 {
-                    trigger_cc30wk_mode(1);
-                }
-                last_preset = Some(preset);
-            }
-
-            let turbo = perf.turbo_enabled.load(Ordering::Relaxed);
-            let pct = if turbo { perf.cpu_max_pct.load(Ordering::Relaxed) } else { 99 };
-            if last_cpu != Some(pct) {
-                apply_cpu_throttle(pct);
-                last_cpu = Some(pct);
-            }
-
-            let core = perf.gpu_core_oc.load(Ordering::Relaxed) as i16;
-            let mem = perf.gpu_mem_oc.load(Ordering::Relaxed) as i16;
-            if last_gpu != Some((core, mem)) {
-                apply_gpu_offset(core, mem);
-                last_gpu = Some((core, mem));
-            }
-            let t_lim = perf.gpu_temp_limit.load(Ordering::Relaxed) as i16;
-            if last_tlim != Some(t_lim) {
-                apply_gpu_thermal_limit(t_lim);
-                last_tlim = Some(t_lim);
-            }
-        }
-    });
-}
-
-/// Arkaplan thread'i: gercek EC sensorleri + fan yazma + CPU frekansi (500 ms'de bir)
-fn spawn_perf_thread(perf: Arc<PerfState>, dll_path: Arc<Mutex<String>>, epoch: Instant) {
-    std::thread::spawn(move || {
-        let mut last_dll = String::new();
-        let mut get_fn: Option<GetDataIntFn> = None;
-        let mut set_fn: Option<SetDataIntFn> = None;
-        let mut app_write_fn: Option<WriteAppFn> = None;
-        let mut pdh = PdhFreq::new();
-        let mut next_probe = 0u64;
-
-        loop {
-            let now = epoch.elapsed().as_millis() as u64;
-
-            // Dosya var mi kontrolu: 10 snde bir (eskiden her karede yapiliyordu)
-            if now >= next_probe {
-                perf.tstudio_found.store(find_tstudio_dir().is_some(), Ordering::Relaxed);
-                perf.gpu_found.store(find_control_gpu_exe().is_some(), Ordering::Relaxed);
-                next_probe = now + 10_000;
-            }
-
-            // DLL guncelleme
-            let dll = dll_path.lock().unwrap().clone();
-            if dll != last_dll {
-                last_dll = dll.clone();
-                get_fn = load_dchu_get(&dll);
-                set_fn = load_dchu_set(&dll);
-                app_write_fn = load_dchu_app_write(&dll);
-            }
-
-            // Guvenlik: manuel/ozel fan modunda asiri sicaklikta otomatige don
-            let ct = perf.cpu_temp.load(Ordering::Relaxed);
-            let gt = perf.gpu_temp_hw.load(Ordering::Relaxed);
-            if perf.fan_mode.load(Ordering::Relaxed) == 2 && (ct >= 88 || gt >= 85) {
-                perf.fan_mode.store(0, Ordering::Relaxed);
-                perf.fan_req.store(true, Ordering::Relaxed);
-            }
-
-            // Fan yazma istegi
-            if perf.fan_req.swap(false, Ordering::Relaxed) {
-                if let Some(sf) = set_fn {
-                    let rc = fan_apply(sf, app_write_fn, &perf);
-                    perf.fan_last_rc.store(rc, Ordering::Relaxed);
-                }
-            }
-
-            // SENSOR OKUMA
-            if let Some(f) = get_fn {
-                if let Some(v99) = dchu_read(f, 99) {
-                    let cpu_t = ((v99 >> 16) & 0xFF) as i32;
-                    let cpu_d = ((v99 >> 8) & 0xFF) as i32;
-                    if cpu_t > 0 && cpu_t < 115 {
-                        perf.cpu_temp.store(cpu_t, Ordering::Relaxed);
-                    }
-                    if cpu_d >= 0 && cpu_d <= 100 {
-                        perf.cpu_fan_duty.store(cpu_d, Ordering::Relaxed);
-                    }
-                }
-                if let Some(v100) = dchu_read(f, 100) {
-                    let gpu_t = ((v100 >> 16) & 0xFF) as i32;
-                    let gpu_d = ((v100 >> 8) & 0xFF) as i32;
-                    if gpu_t > 0 && gpu_t < 115 {
-                        perf.gpu_temp_hw.store(gpu_t, Ordering::Relaxed);
-                    }
-                    if gpu_d >= 0 && gpu_d <= 100 {
-                        perf.gpu_fan_duty.store(gpu_d, Ordering::Relaxed);
-                    }
-                }
-                if let Some(v112) = dchu_read(f, 112) {
-                    let f1 = (v112 & 0xFFFF) as i32;
-                    let f2 = ((v112 >> 16) & 0xFFFF) as i32;
-                    if f1 > 0 && f1 < 10000 {
-                        perf.fan_cpu_rpm.store(f1, Ordering::Relaxed);
-                    }
-                    if f2 > 0 && f2 < 10000 {
-                        perf.fan_gpu_rpm.store(f2, Ordering::Relaxed);
-                    }
-                }
-                if let Some(cs) = dchu_read(f, 119) {
-                    perf.charge_raw.store(cs, Ordering::Relaxed);
-                }
-                perf.sensor_ok.store(true, Ordering::Relaxed);
-                perf.last_read_ms.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
-            } else {
-                perf.sensor_ok.store(false, Ordering::Relaxed);
-            }
-
-            // Gercek CPU frekansi
-            if let Some(mhz) = pdh.read() {
-                perf.cpu_mhz.store(mhz.round() as u32, Ordering::Relaxed);
-            }
-
-            std::thread::sleep(Duration::from_millis(500));
         }
     });
 }
@@ -1914,7 +2426,25 @@ fn poll_keys(
     }
 }
 
-fn info_text(s: &Settings, i: &Inputs) -> String {
+fn info_text(s: &Settings, i: &Inputs, sens: &Sensors) -> String {
+    let screen_summary = || {
+        let be = match sens.screen_backend.load(Ordering::Relaxed) {
+            1 => "DXGI",
+            2 => "GDI",
+            _ => "...",
+        };
+        let dom = sens.screen_dom_rgb.load(Ordering::Relaxed);
+        let lvl = sens.screen_lvl_pct.load(Ordering::Relaxed);
+        format!(
+            "{} · Çizgi %{:.0} · Baskın #{:02X}{:02X}{:02X} · Parlaklık %{}",
+            be,
+            s.screen_strip,
+            (dom >> 16) & 0xFF,
+            (dom >> 8) & 0xFF,
+            dom & 0xFF,
+            lvl
+        )
+    };
     match s.mode {
         Mode::System => match s.sys_src {
             SysSrc::Cpu => format!("CPU yükü %{:.0}", i.cpu * 100.0),
@@ -1946,18 +2476,23 @@ fn info_text(s: &Settings, i: &Inputs) -> String {
             }
         }
         Mode::Music => format!("Ses seviyesi %{:.0}", i.audio * 100.0),
-        Mode::Screen => format!(
-            "Ekran rengi #{:02X}{:02X}{:02X}",
-            c255(i.screen[0]),
-            c255(i.screen[1]),
-            c255(i.screen[2])
-        ),
+        Mode::Screen => screen_summary(),
         Mode::TypingHeat => format!("Yazma hızı %{:.0}", i.typing * 100.0),
-        Mode::Combine => format!(
-            "Arka plan: {}{}",
-            if s.cmb_bg { s.cmb_base.name() } else { "yok" },
-            if s.cmb_keys && i.act > 0.5 { " • yazıyor" } else { "" }
-        ),
+        Mode::Combine => {
+            if s.cmb_bg && s.cmb_base == Mode::Screen {
+                format!(
+                    "{}{}",
+                    screen_summary(),
+                    if s.cmb_keys && i.act > 0.5 { " • yazıyor" } else { "" }
+                )
+            } else {
+                format!(
+                    "Arka plan: {}{}",
+                    if s.cmb_bg { s.cmb_base.name() } else { "yok" },
+                    if s.cmb_keys && i.act > 0.5 { " • yazıyor" } else { "" }
+                )
+            }
+        }
         Mode::IdleActive => format!("Boşta {:.0} sn", i.idle_secs),
         Mode::DayTone => format!("Saat {:02}:{:02}", i.hour as i32, ((i.hour.fract()) * 60.0) as i32),
         Mode::Caps => {
@@ -2047,11 +2582,14 @@ fn engine(
             .store(eff == Mode::System && s.sys_src == SysSrc::Gpu, Ordering::Relaxed);
         sens.ping_needed.store(eff == Mode::Ping, Ordering::Relaxed);
         sens.screen_on.store(eff == Mode::Screen, Ordering::Relaxed);
+        sens.screen_show_line
+            .store(s.screen_show_line && eff == Mode::Screen, Ordering::Relaxed);
         sens.screen_strip.store(f2u(s.screen_strip), Ordering::Relaxed);
         sens.screen_vivid.store(f2u(s.screen_vivid), Ordering::Relaxed);
         sens.screen_adapt.store(s.screen_adapt, Ordering::Relaxed);
         sens.screen_min.store(f2u(s.screen_min), Ordering::Relaxed);
         sens.screen_gamma.store(f2u(s.screen_gamma), Ordering::Relaxed);
+        sens.max_fps.store(s.max_fps.clamp(1, 60), Ordering::Relaxed);
         if s.ping_host != last_host {
             last_host = s.ping_host.clone();
             *sens.ping_host.lock().unwrap() = last_host.clone();
@@ -2081,11 +2619,11 @@ fn engine(
             if let Some(l) = led.as_mut() {
                 l.last = 0;
             }
-            next_force = now + 2.0;
+            next_force = now + 5.0;
         }
 
-        // CPU / RAM
-        if now >= next_sys {
+        // CPU / RAM (yalnizca System modunda okunur)
+        if eff == Mode::System && now >= next_sys {
             next_sys = now + 0.5;
             let (mut idle, mut ker, mut usr) = (0u64, 0u64, 0u64);
             unsafe {
@@ -2105,8 +2643,8 @@ fn engine(
                 }
             }
         }
-        // Pil
-        if now >= next_batt {
+        // Pil (yalnizca Battery modunda okunur)
+        if eff == Mode::Battery && now >= next_batt {
             next_batt = now + 2.0;
             let mut ps: PowerStatus = unsafe { std::mem::zeroed() };
             unsafe {
@@ -2117,22 +2655,32 @@ fn engine(
                 }
             }
         }
-        // Saat
-        let mut st: SystemTime = unsafe { std::mem::zeroed() };
-        unsafe {
-            GetLocalTime(&mut st);
-        }
-        let hour = st.hour as f64 + st.min as f64 / 60.0;
+        // Saat (yalnizca DayTone modunda okunur)
+        let hour = if eff == Mode::DayTone {
+            let mut st: SystemTime = unsafe { std::mem::zeroed() };
+            unsafe {
+                GetLocalTime(&mut st);
+            }
+            st.hour as f64 + st.min as f64 / 60.0
+        } else {
+            12.0
+        };
 
-        // Bosta, caps
+        // Bosta, caps (yalnizca ilgili modlarda okunur)
         let mut idle_secs = 0.0f64;
-        let mut li = LastInputInfo { size: 8, time: 0 };
-        unsafe {
-            if GetLastInputInfo(&mut li) != 0 {
-                idle_secs = GetTickCount().wrapping_sub(li.time) as f64 / 1000.0;
+        if eff == Mode::IdleActive {
+            let mut li = LastInputInfo { size: 8, time: 0 };
+            unsafe {
+                if GetLastInputInfo(&mut li) != 0 {
+                    idle_secs = GetTickCount().wrapping_sub(li.time) as f64 / 1000.0;
+                }
             }
         }
-        let caps = unsafe { (GetKeyState(0x14) & 1) != 0 };
+        let caps = if s.mode == Mode::Caps || (s.mode == Mode::Combine && s.cmb_caps) {
+            unsafe { (GetKeyState(0x14) & 1) != 0 }
+        } else {
+            false
+        };
 
         // Yazma
         while let Some(&f) = keys.front() {
@@ -2180,16 +2728,21 @@ fn engine(
         }
         beat *= (-dt / 0.18).exp();
 
-        // Ekran rengi (yumusatilmis)
+        // Ekran rengi (hizli tepki + sabit sahnede sifir titresim icin yakinsama)
         let packed = sens.screen_rgb.load(Ordering::Relaxed);
         let target_screen = [
             ((packed >> 16) & 0xFF) as f64,
             ((packed >> 8) & 0xFF) as f64,
             (packed & 0xFF) as f64,
         ];
-        let k = 1.0 - (-dt / 0.25).exp();
+        let k = 1.0 - (-dt / 0.12).exp();
         for c in 0..3 {
-            screen_s[c] += (target_screen[c] - screen_s[c]) * k;
+            let diff = target_screen[c] - screen_s[c];
+            if diff.abs() < 0.4 {
+                screen_s[c] = target_screen[c];
+            } else {
+                screen_s[c] += diff * k;
+            }
         }
 
         // Pomodoro
@@ -2281,28 +2834,39 @@ fn engine(
         {
             let mut stt = status.lock().unwrap();
             stt.color = [c255(c[0]) as u8, c255(c[1]) as u8, c255(c[2]) as u8];
-            stt.info = info_text(&s, &inp);
+            stt.info = info_text(&s, &inp, &sens);
             stt.error = err.clone();
             stt.send_ms = send_ms;
         }
 
-        // Bir sonraki kareye kadar bekle, bu sirada tus vuruslarini yakala
-        let next_frame = now + 0.025;
+        // Bir sonraki kareye kadar tam ms araliginda bekle (30 FPS -> 33.3 ms, 24 FPS -> 41.7 ms)
+        let interval_ms = frame_interval_ms(s.max_fps);
+        let next_frame = now + interval_ms / 1000.0;
+        let need_keys = matches!(
+            s.mode,
+            Mode::KeyFlash | Mode::TypingHeat | Mode::Glow | Mode::IdleActive
+        ) || (s.mode == Mode::Combine && s.cmb_keys);
         while !quit.load(Ordering::Relaxed) {
             let tn = sens.epoch.elapsed().as_secs_f64();
             if tn >= next_frame {
                 break;
             }
-            poll_keys(
-                &mut prev_down,
-                &mut keys,
-                &mut flash,
-                &mut flash_hue,
-                &mut glow,
-                &mut last_press,
-                tn,
-            );
-            std::thread::sleep(Duration::from_millis(3));
+            if need_keys {
+                poll_keys(
+                    &mut prev_down,
+                    &mut keys,
+                    &mut flash,
+                    &mut flash_hue,
+                    &mut glow,
+                    &mut last_press,
+                    tn,
+                );
+                let rem_us = ((next_frame - tn) * 1_000_000.0).clamp(500.0, 8_000.0) as u64;
+                std::thread::sleep(Duration::from_micros(rem_us));
+            } else {
+                let rem_us = ((next_frame - tn) * 1_000_000.0).clamp(500.0, 100_000.0) as u64;
+                std::thread::sleep(Duration::from_micros(rem_us));
+            }
         }
     }
 
@@ -2467,14 +3031,11 @@ fn key_panel(ui: &mut egui::Ui, s: &mut Settings, show_hold: bool) {
     }
 }
 
-/// Hangi ana sekme secili?
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab { Led, Perf }
-
 impl App {
-    /// LED sekmesi: sag panel + merkez kartlar (orijinal yerlesim)
+    /// LED kontrol arayuzu: sag ayar paneli + merkez efekt kartlari
     fn draw_led_tab(&mut self, ctx: &egui::Context, t: f64) {
-        egui::SidePanel::right("opts").min_width(300.0).show(ctx, |ui| {
+        egui::SidePanel::right("opts").min_width(310.0).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
             ui.add_space(8.0);
             let m = self.settings.mode;
             let eff = if m == Mode::Combine {
@@ -2549,14 +3110,39 @@ impl App {
                     ui.label("Sistemden çalan sesi dinler (YouTube, Spotify...).");
                 }
                 Mode::Screen => {
-                    ui.add(egui::Slider::new(&mut self.settings.screen_strip, 4.0..=40.0).text("Şerit yüksekliği %"));
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.screen_strip, 1.0..=99.0)
+                                .text("Çizgi %")
+                                .fixed_decimals(0),
+                        );
+                        ui.checkbox(&mut self.settings.screen_show_line, "Ekranda göster");
+                    });
+                    ui.label(
+                        egui::RichText::new("Seçili çizgi üzerindeki en fazla bulunan (baskın) renk DXGI ile okunur; gösterge çizgisi yakalamadan gizlenir.")
+                            .small()
+                            .color(Color32::from_gray(130)),
+                    );
+                    ui.add_space(4.0);
                     ui.add(egui::Slider::new(&mut self.settings.screen_vivid, 1.0..=3.0).text("Canlılık"));
-                    ui.label("Birincil monitörün alt şeridi okunur.");
-                    ui.checkbox(&mut self.settings.screen_adapt, "Ekran parlaklığına göre ışığı ayarla");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.settings.screen_adapt, "Rengin parlaklığına göre klavye parlaklığını ayarla");
                     if self.settings.screen_adapt {
-                        ui.add(egui::Slider::new(&mut self.settings.screen_min, 0.0..=40.0).text("En düşük parlaklık % (siyahta)").fixed_decimals(0));
-                        ui.add(egui::Slider::new(&mut self.settings.screen_gamma, 1.0..=3.0).text("Koyu renk bastırma").fixed_decimals(1));
-                        ui.label(egui::RichText::new("Siyah ve koyu bordo gibi renklerde ışık kısılır, açık ve cırtlak renklerde parlar.").small().color(Color32::from_gray(130)));
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.screen_min, 0.0..=100.0)
+                                .text("Minimum parlaklık %")
+                                .fixed_decimals(0),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.settings.screen_gamma, 1.0..=3.5)
+                                .text("Koyu renk bastırma (gamma)")
+                                .fixed_decimals(1),
+                        );
+                        ui.label(
+                            egui::RichText::new("sRGB algısal parlaklık: renk siyaha yaklaştıkça minimum parlaklığa (%1 varsayılan) iner, parlak renge yaklaştıkça %100'e çıkar. Combine modunda da çalışır.")
+                                .small()
+                                .color(Color32::from_gray(130)),
+                        );
                     }
                 }
                 Mode::Pomodoro => {
@@ -2578,12 +3164,9 @@ impl App {
             ui.separator();
             ui.label(egui::RichText::new("InsydeDCHU.dll yolu").color(Color32::from_gray(150)));
             ui.text_edit_singleline(&mut self.settings.dll_path);
-            // DLL yolu degisince perf thread'ine bildir
-            {
-                let mut shared_dll = self.perf_dll_path.lock().unwrap();
-                if *shared_dll != self.settings.dll_path { *shared_dll = self.settings.dll_path.clone(); }
-            }
             ui.label(egui::RichText::new("Control Center / CC40 kapalı olmalı.").small().color(Color32::from_gray(120)));
+            ui.add_space(8.0);
+            });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -2599,404 +3182,31 @@ impl App {
         });
     }
 
-    /// Performans sekmesi: 4 Hazir Mod + ThrottleStop Tarzi Advanced Ayarlar + Dogrulanmis Canli Sensorler + Fan Kontrolu
-    fn draw_perf_tab(&mut self, ctx: &egui::Context) {
-        let cpu_temp     = self.perf.cpu_temp.load(Ordering::Relaxed);
-        let gpu_temp_hw  = self.perf.gpu_temp_hw.load(Ordering::Relaxed);
-        let cpu_duty     = self.perf.cpu_fan_duty.load(Ordering::Relaxed);
-        let gpu_duty     = self.perf.gpu_fan_duty.load(Ordering::Relaxed);
-        let fan_cpu      = self.perf.fan_cpu_rpm.load(Ordering::Relaxed);
-        let fan_gpu      = self.perf.fan_gpu_rpm.load(Ordering::Relaxed);
-        let charge_raw   = self.perf.charge_raw.load(Ordering::Relaxed);
-        let sensor_ok    = self.perf.sensor_ok.load(Ordering::Relaxed);
-        let age_ms       = self.epoch.elapsed().as_millis() as u64;
-        let last_read    = self.perf.last_read_ms.load(Ordering::Relaxed);
-        let age_secs     = if last_read == 0 { 999u64 } else { (age_ms.saturating_sub(last_read)) / 1000 };
-
-        let mut preset     = self.perf.active_preset.load(Ordering::Relaxed);
-        let mut turbo      = self.perf.turbo_enabled.load(Ordering::Relaxed);
-        let mut cpu_pct    = self.perf.cpu_max_pct.load(Ordering::Relaxed);
-        let mut core_oc    = self.perf.gpu_core_oc.load(Ordering::Relaxed);
-        let mut mem_oc     = self.perf.gpu_mem_oc.load(Ordering::Relaxed);
-        let mut t_limit    = self.perf.gpu_temp_limit.load(Ordering::Relaxed);
-        let mut fan_m      = self.perf.fan_mode.load(Ordering::Relaxed);
-        let mut fan_pct    = self.perf.fan_manual_pct.load(Ordering::Relaxed);
-        let mut changed    = false;
-
-        let tstudio_found  = self.perf.tstudio_found.load(Ordering::Relaxed);
-        let gpu_found      = self.perf.gpu_found.load(Ordering::Relaxed);
-        let cpu_mhz        = self.perf.cpu_mhz.load(Ordering::Relaxed);
-        let fan_rc         = self.perf.fan_last_rc.load(Ordering::Relaxed);
-        let mut fan1       = self.perf.fan1_pct.load(Ordering::Relaxed);
-        let mut fan2       = self.perf.fan2_pct.load(Ordering::Relaxed);
-
-        egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.add_space(8.0);
-
-                // Durum cubugu
-                ui.horizontal(|ui| {
-                    if sensor_ok {
-                        ui.colored_label(Color32::from_rgb(80, 220, 120), format!("● DCHU EC Bağlı ({} sn önce güncellendi)", age_secs));
-                    } else {
-                        ui.colored_label(Color32::from_rgb(255, 100, 80), "● DCHU Bekleniyor / Bağlanamadı");
-                    }
-                    ui.separator();
-                    if tstudio_found {
-                        ui.colored_label(Color32::from_rgb(80, 200, 120), "● Masaüstü tstudio Bağlı");
-                    } else {
-                        ui.colored_label(Color32::from_rgb(200, 150, 50), "⚠ Masaüstü tstudio Bulunamadı");
-                    }
-                    ui.separator();
-                    if gpu_found {
-                        ui.colored_label(Color32::from_rgb(80, 200, 120), "● GPU API Hazır");
-                    } else {
-                        ui.colored_label(Color32::from_gray(140), "○ GPU API Yok");
-                    }
-                });
-                ui.add_space(10.0);
-
-                // ============================================================
-                //  1. BÖLÜM: 4 HAZIR GÜÇ MODU (CC40 Standartları)
-                // ============================================================
-                ui.heading(egui::RichText::new("⚡ Hızlı Güç Modları (CC40)").color(Color32::from_rgb(255, 180, 60)));
-                ui.add_space(4.0);
-
-                ui.horizontal(|ui| {
-                    // 1. Performans
-                    let is_p = preset == 0;
-                    let p_btn = egui::Button::new(
-                        egui::RichText::new("⚡ Performans\n(Maksimum Hız)").color(if is_p { Color32::WHITE } else { Color32::from_rgb(255, 160, 40) })
-                    ).min_size(egui::vec2(140.0, 55.0)).fill(if is_p { Color32::from_rgb(180, 60, 20) } else { Color32::from_rgb(45, 30, 10) });
-
-                    if ui.add(p_btn).clicked() {
-                        preset = 0;
-                        turbo = true;
-                        cpu_pct = 100;
-                        fan_m = 0; // Auto fan
-                        changed = true;
-                    }
-
-                    // 2. Eğlence
-                    let is_e = preset == 1;
-                    let e_btn = egui::Button::new(
-                        egui::RichText::new("🎬 Eğlence\n(Dengeli)").color(if is_e { Color32::WHITE } else { Color32::from_rgb(255, 210, 60) })
-                    ).min_size(egui::vec2(140.0, 55.0)).fill(if is_e { Color32::from_rgb(160, 130, 20) } else { Color32::from_rgb(40, 35, 15) });
-
-                    if ui.add(e_btn).clicked() {
-                        preset = 1;
-                        turbo = true;
-                        cpu_pct = 100;
-                        fan_m = 0;
-                        changed = true;
-                    }
-
-                    // 3. Sessiz
-                    let is_q = preset == 2;
-                    let q_btn = egui::Button::new(
-                        egui::RichText::new("🔇 Sessiz\n(Sessiz Fan)").color(if is_q { Color32::WHITE } else { Color32::from_rgb(100, 200, 255) })
-                    ).min_size(egui::vec2(140.0, 55.0)).fill(if is_q { Color32::from_rgb(20, 80, 140) } else { Color32::from_rgb(15, 30, 45) });
-
-                    if ui.add(q_btn).clicked() {
-                        preset = 2;
-                        turbo = false; // Sessiz modda Turbo kapalı (soğuk & sessiz)
-                        cpu_pct = 85;
-                        fan_m = 0;
-                        changed = true;
-                    }
-
-                    // 4. Güç Tasarrufu
-                    let is_s = preset == 3;
-                    let s_btn = egui::Button::new(
-                        egui::RichText::new("🍃 Güç Tasarrufu\n(Maksimum Pil)").color(if is_s { Color32::WHITE } else { Color32::from_rgb(90, 230, 120) })
-                    ).min_size(egui::vec2(140.0, 55.0)).fill(if is_s { Color32::from_rgb(20, 120, 50) } else { Color32::from_rgb(15, 40, 20) });
-
-                    if ui.add(s_btn).clicked() {
-                        preset = 3;
-                        turbo = false;
-                        cpu_pct = 70;
-                        fan_m = 0;
-                        changed = true;
-                    }
-                });
-
-                ui.add_space(14.0);
-                ui.separator();
-
-                // ============================================================
-                //  2. BÖLÜM: FAN KONTROLÜ (RPM & % Slider & Turbo)
-                // ============================================================
-                ui.heading(egui::RichText::new("🌀 Fan Kontrolü & Ayarları").color(Color32::from_rgb(120, 220, 255)));
-                ui.add_space(4.0);
-
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("CPU Frekansı:").strong());
-                        if cpu_mhz > 0 {
-                            ui.colored_label(Color32::from_rgb(255, 190, 70), format!("{} MHz", cpu_mhz));
-                        } else {
-                            ui.label("— MHz");
-                        }
-                        ui.separator();
-                        ui.label(egui::RichText::new("Anlık Devir:").strong());
-                        if fan_cpu > 0 {
-                            ui.colored_label(Color32::from_rgb(100, 220, 255), format!("CPU fan: {} RPM", fan_cpu));
-                        } else {
-                            ui.label("CPU fan: — RPM");
-                        }
-                        ui.separator();
-                        if fan_gpu > 0 {
-                            ui.colored_label(Color32::from_rgb(130, 255, 160), format!("GPU fan: {} RPM", fan_gpu));
-                        } else {
-                            ui.label("GPU fan: — RPM");
-                        }
-                        ui.separator();
-                        ui.label(format!("Yük: CPU %{} / GPU %{}", cpu_duty.max(0), gpu_duty.max(0)));
-                    });
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Çalışma Rejimi:");
-                        if ui.selectable_value(&mut fan_m, 0, "🌀 Otomatik").clicked() {
-                            changed = true;
-                        }
-                        if ui.selectable_value(&mut fan_m, 1, "🚀 En fazla (iki fan %100)").clicked() {
-                            changed = true;
-                        }
-                        if ui.selectable_value(&mut fan_m, 2, "🎚️ Özel (fan başına)").clicked() {
-                            changed = true;
-                        }
-                    });
-
-                    if fan_m == 2 {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Fan Hız Limiti:");
-                            if ui.add(egui::Slider::new(&mut fan_pct, 20..=100).text("%").fixed_decimals(0)).changed() {
-                                fan1 = fan_pct;
-                                fan2 = fan_pct;
-                                changed = true;
-                            }
-                        });
-                        let rc_txt = if fan_rc == i32::MIN {
-                            "bekleniyor".to_string()
-                        } else if fan_rc >= 0 {
-                            format!("EC/FnKey senkronize (kod {})", fan_rc)
-                        } else {
-                            format!("EC Hata kodu {}", fan_rc)
-                        };
-                        ui.label(egui::RichText::new(rc_txt).small().color(Color32::from_gray(130)));
-                        ui.label(egui::RichText::new("Güvenlik: CPU ≥88°C veya GPU ≥85°C olursa otomatik moda döner.").small().color(Color32::from_gray(110)));
-                    }
-                });
-
-                ui.add_space(14.0);
-                ui.separator();
-
-                // ============================================================
-                //  3. BÖLÜM: THROTTLESTOP TARZI GELİŞMİŞ AYARLAR (ADVANCED)
-                // ============================================================
-                ui.heading(egui::RichText::new("🛠️ Gelişmiş Ayarlar (ThrottleStop & GPU OC/UV)").color(Color32::from_rgb(130, 200, 255)));
-                ui.add_space(4.0);
-
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        // CPU Turbo Switch
-                        if ui.checkbox(&mut turbo, "⚡ CPU Turbo Boost").changed() {
-                            preset = 255;
-                            changed = true;
-                        }
-                        if turbo {
-                            ui.colored_label(Color32::from_rgb(255, 150, 50), "(Aktif - Yüksek frekansa fırlar)");
-                        } else {
-                            ui.colored_label(Color32::from_rgb(100, 200, 255), "(Kapalı - Taban saat hızına kilitli, soğuk ve serin)");
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    // CPU Throttle Slider
-                    ui.horizontal(|ui| {
-                        ui.label("İşlemci Güç Limiti:");
-                        if ui.add(egui::Slider::new(&mut cpu_pct, 50..=100).text("%").fixed_decimals(0)).changed() {
-                            preset = 255;
-                            changed = true;
-                        }
-                    });
-                });
-
-                ui.add_space(8.0);
-                // GPU Overclock / Undervolt Grubu
-                ui.group(|ui| {
-                    ui.label(egui::RichText::new("🎮 NVIDIA GPU Frekans & Sıcaklık Limiti").strong());
-                    ui.add_space(4.0);
-
-                    ui.horizontal(|ui| {
-                        ui.label("GPU Çekirdek Frekansı (Core Offset):");
-                        if ui.add(egui::Slider::new(&mut core_oc, -200..=200).text("MHz")).changed() {
-                            preset = 255;
-                            changed = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("GPU Bellek Frekansı (Mem Offset):");
-                        if ui.add(egui::Slider::new(&mut mem_oc, -500..=500).text("MHz")).changed() {
-                            preset = 255;
-                            changed = true;
-                        }
-                    });
-
-                    ui.horizontal(|ui| {
-                        ui.label("GPU Sıcaklık Limiti (Thermal Limit):");
-                        if ui.add(egui::Slider::new(&mut t_limit, 65..=87).text("°C")).changed() {
-                            preset = 255;
-                            changed = true;
-                        }
-                    });
-
-                    if ui.button("↺ GPU Ayarlarını Sıfırla (0 MHz)").clicked() {
-                        core_oc = 0;
-                        mem_oc = 0;
-                        t_limit = 86;
-                        preset = 255;
-                        changed = true;
-                    }
-                });
-
-                // Değişiklik olduysa arka plana uygula emri ver
-                if changed {
-                    self.perf.active_preset.store(preset, Ordering::Relaxed);
-                    self.perf.turbo_enabled.store(turbo, Ordering::Relaxed);
-                    self.perf.cpu_max_pct.store(cpu_pct, Ordering::Relaxed);
-                    self.perf.gpu_core_oc.store(core_oc, Ordering::Relaxed);
-                    self.perf.gpu_mem_oc.store(mem_oc, Ordering::Relaxed);
-                    self.perf.gpu_temp_limit.store(t_limit, Ordering::Relaxed);
-                    self.perf.fan_mode.store(fan_m, Ordering::Relaxed);
-                    self.perf.fan_manual_pct.store(fan_pct, Ordering::Relaxed);
-                    self.perf.fan1_pct.store(fan1, Ordering::Relaxed);
-                    self.perf.fan2_pct.store(fan2, Ordering::Relaxed);
-                    let now_ms = self.epoch.elapsed().as_millis() as u64;
-                    self.perf.apply_at_ms.store(now_ms + 400, Ordering::Relaxed); // slider birakilana kadar bekle
-                    self.perf.apply_req.store(true, Ordering::Relaxed);
-                    self.perf.fan_req.store(true, Ordering::Relaxed);
-                }
-
-                ui.add_space(14.0);
-                ui.separator();
-
-                // ============================================================
-                //  4. BÖLÜM: GERÇEK ZAMANLI DONANIM SENSÖRLERİ (DOĞRU EC VERİSİ)
-                // ============================================================
-                ui.heading(egui::RichText::new("🌡️ Canlı Donanım Sensörleri (DCHU EC)").color(Color32::from_rgb(90, 220, 150)));
-                ui.add_space(6.0);
-
-                egui::Grid::new("hw_sensors_grid").num_columns(3).spacing([24.0, 8.0]).show(ui, |ui| {
-                    // CPU Frekansı (PDH)
-                    ui.label(egui::RichText::new("CPU Frekansı").color(Color32::from_gray(210)));
-                    if cpu_mhz > 0 {
-                        ui.label(format!("{} MHz", cpu_mhz));
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "Okunuyor...");
-                    }
-                    ui.label(egui::RichText::new("Windows PDH").small().color(Color32::from_gray(120)));
-                    ui.end_row();
-
-                    // CPU Sıcaklığı
-                    ui.label(egui::RichText::new("CPU Sıcaklığı").color(Color32::from_gray(210)));
-                    if cpu_temp > 0 {
-                        ui.colored_label(temp_color(cpu_temp), format!("{} °C", cpu_temp));
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "Okunuyor...");
-                    }
-                    ui.label(egui::RichText::new(format!("Fan: %{}", cpu_duty.max(0))).small().color(Color32::from_gray(120)));
-                    ui.end_row();
-
-                    // GPU Sıcaklığı
-                    ui.label(egui::RichText::new("GPU Sıcaklığı").color(Color32::from_gray(210)));
-                    if gpu_temp_hw > 0 {
-                        ui.colored_label(temp_color(gpu_temp_hw), format!("{} °C", gpu_temp_hw));
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "Okunuyor...");
-                    }
-                    ui.label(egui::RichText::new(format!("Fan: %{}", gpu_duty.max(0))).small().color(Color32::from_gray(120)));
-                    ui.end_row();
-
-                    // CPU Fan Hızı
-                    ui.label(egui::RichText::new("CPU Fan Devri").color(Color32::from_gray(210)));
-                    if fan_cpu > 0 {
-                        ui.label(format!("{} RPM", fan_cpu));
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "—");
-                    }
-                    ui.label(egui::RichText::new("Fan #1 (CPU)").small().color(Color32::from_gray(120)));
-                    ui.end_row();
-
-                    // GPU Fan Hızı
-                    ui.label(egui::RichText::new("GPU Fan Devri").color(Color32::from_gray(210)));
-                    if fan_gpu > 0 {
-                        ui.label(format!("{} RPM", fan_gpu));
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "—");
-                    }
-                    ui.label(egui::RichText::new("Fan #2 (GPU)").small().color(Color32::from_gray(120)));
-                    ui.end_row();
-
-                    // Şarj Durumu
-                    ui.label(egui::RichText::new("Güç Durumu").color(Color32::from_gray(210)));
-                    if charge_raw >= 0 {
-                        let state = match (charge_raw >> 16) & 0xFF {
-                            1 => "⚡ Şarj Ediliyor",
-                            2 => "🔋 Pil Dolu",
-                            _ => "🔌 Fişe Takılı",
-                        };
-                        ui.label(state);
-                    } else {
-                        ui.colored_label(Color32::from_gray(100), "—");
-                    }
-                    ui.label(egui::RichText::new(format!("0x{:06X}", charge_raw)).small().color(Color32::from_gray(100)));
-                    ui.end_row();
-                });
-
-                ui.add_space(14.0);
-                ui.separator();
-                ui.label(egui::RichText::new(
-                    "💡 tstudio Entegrasyonu: DLL ve EXE dosyaları doğrudan masaüstündeki tstudio klasöründen dinamik olarak okunur. Repoya harici ikili dosya eklenmesine gerek yoktur."
-                ).small().color(Color32::from_gray(140)));
-            });
-        });
-    }
-}
-
-/// Sıcaklığa göre renk: soğuk=mavi, orta=sarı, sıcak=kırmızı
-fn temp_color(t: i32) -> Color32 {
-    if t < 50 { Color32::from_rgb(80, 180, 255) }
-    else if t < 70 { Color32::from_rgb(255, 220, 60) }
-    else if t < 85 { Color32::from_rgb(255, 140, 40) }
-    else { Color32::from_rgb(255, 70, 70) }
 }
 
 struct App {
     settings: Settings,
     shared: Arc<Mutex<Settings>>,
     status: Arc<Mutex<Status>>,
+    sens: Arc<Sensors>,
+    seen_tray_toggle: u32,
     t0: Instant,
     saved_text: String,
-    // Aktif sekme
-    tab: Tab,
-    // Performans altyapisi
-    perf: Arc<PerfState>,
-    perf_dll_path: Arc<Mutex<String>>,
-    epoch: Instant,
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let cur_toggle = self.sens.tray_toggle_nonce.load(Ordering::Relaxed);
+        if cur_toggle != self.seen_tray_toggle {
+            self.seen_tray_toggle = cur_toggle;
+            self.settings.on = self.shared.lock().unwrap().on;
+        }
         let t = self.t0.elapsed().as_secs_f64();
         let st = self.status.lock().unwrap().clone();
-        let dirty = self.tab == Tab::Led && self.settings.to_text() != self.saved_text;
+        let dirty = self.settings.to_text() != self.saved_text;
 
         // ----------------------------------------------------------------
-        //  UST PANEL: baslik + klavye + sekme secimi
+        //  UST PANEL: baslik + klavye + global kontroller
         // ----------------------------------------------------------------
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -3007,7 +3217,7 @@ impl eframe::App for App {
                         .strong(),
                 );
                 ui.label(
-                    egui::RichText::new("tek bölgeli klavye + performans merkezi")
+                    egui::RichText::new("tek bölgeli klavye LED kontrolü")
                         .color(Color32::from_gray(140)),
                 );
             });
@@ -3015,51 +3225,36 @@ impl eframe::App for App {
             draw_keyboard(ui, st.color);
             ui.add_space(6.0);
 
-            // Sekme butonlari
-            ui.horizontal(|ui| {
-                let led_btn = egui::Button::new(
-                    egui::RichText::new("💡  LED Efektleri").color(
-                        if self.tab == Tab::Led { Color32::from_rgb(130, 200, 255) }
-                        else { Color32::from_gray(180) }
-                    )
-                ).fill(
-                    if self.tab == Tab::Led { Color32::from_rgb(28, 40, 60) }
-                    else { Color32::from_rgb(20, 20, 28) }
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.settings.on, "Işık açık");
+                ui.add(
+                    egui::Slider::new(&mut self.settings.brightness, 0.05..=1.0)
+                        .text("Parlaklık")
+                        .fixed_decimals(2),
                 );
-                if ui.add(led_btn).clicked() { self.tab = Tab::Led; }
-
-                let perf_btn = egui::Button::new(
-                    egui::RichText::new("⚡  Performans").color(
-                        if self.tab == Tab::Perf { Color32::from_rgb(255, 180, 60) }
-                        else { Color32::from_gray(180) }
-                    )
-                ).fill(
-                    if self.tab == Tab::Perf { Color32::from_rgb(50, 36, 10) }
-                    else { Color32::from_rgb(20, 20, 28) }
-                );
-                if ui.add(perf_btn).clicked() { self.tab = Tab::Perf; }
-
                 ui.separator();
-                if self.tab == Tab::Led {
-                    ui.checkbox(&mut self.settings.on, "Işık açık");
-                    ui.add(
-                        egui::Slider::new(&mut self.settings.brightness, 0.05..=1.0)
-                            .text("Parlaklık")
-                            .fixed_decimals(2),
+                let interval_ms = frame_interval_ms(self.settings.max_fps);
+                ui.add(
+                    egui::Slider::new(&mut self.settings.max_fps, 1..=60)
+                        .text("Max FPS")
+                        .suffix(" FPS"),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({:.1} ms)", interval_ms))
+                        .color(Color32::from_rgb(130, 200, 255)),
+                );
+                ui.separator();
+                if ui.button("Kaydet").clicked() {
+                    self.settings.save();
+                    self.saved_text = self.settings.to_text();
+                }
+                if dirty {
+                    ui.colored_label(
+                        Color32::from_rgb(255, 200, 90),
+                        "● kaydedilmemiş değişiklik var",
                     );
-                    ui.separator();
-                    if ui.button("Kaydet").clicked() {
-                        self.settings.save();
-                        self.saved_text = self.settings.to_text();
-                    }
-                    if dirty {
-                        ui.colored_label(
-                            Color32::from_rgb(255, 200, 90),
-                            "● kaydedilmemiş değişiklik var",
-                        );
-                    } else {
-                        ui.colored_label(Color32::from_gray(130), "✓ kaydedildi (program bu ayarla açılır)");
-                    }
+                } else {
+                    ui.colored_label(Color32::from_gray(130), "✓ kaydedildi (program bu ayarla açılır)");
                 }
             });
             ui.add_space(6.0);
@@ -3078,6 +3273,12 @@ impl eframe::App for App {
                     ui.colored_label(Color32::from_rgb(255, 100, 100), format!("● {}", st.error));
                 }
                 ui.separator();
+                ui.label(format!(
+                    "{} FPS ({:.1} ms)",
+                    self.settings.max_fps,
+                    frame_interval_ms(self.settings.max_fps)
+                ));
+                ui.separator();
                 ui.label(&st.info);
                 ui.separator();
                 ui.label(format!(
@@ -3089,15 +3290,25 @@ impl eframe::App for App {
         });
 
         // ----------------------------------------------------------------
-        //  SEKMELERİN İÇERİĞİ
+        //  ANA ICERIK: Sadece Klavye LED Kontrolu
         // ----------------------------------------------------------------
-        match self.tab {
-            Tab::Led => self.draw_led_tab(ctx, t),
-            Tab::Perf => self.draw_perf_tab(ctx),
-        }
+        self.draw_led_tab(ctx, t);
 
         *self.shared.lock().unwrap() = self.settings.clone();
-        ctx.request_repaint_after(Duration::from_millis(if self.tab == Tab::Led { 33 } else { 80 }));
+        let interval_ms = frame_interval_ms(self.settings.max_fps);
+        let (minimized, focused) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.minimized.unwrap_or(false), vp.focused.unwrap_or(true))
+        });
+        if minimized {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        } else if !focused {
+            ctx.request_repaint_after(Duration::from_millis(interval_ms.max(120.0).round() as u64));
+        } else {
+            ctx.request_repaint_after(Duration::from_micros(
+                (interval_ms.max(16.666) * 1000.0).round() as u64,
+            ));
+        }
     }
 }
 
@@ -3127,16 +3338,12 @@ fn main() -> Result<(), eframe::Error> {
     let shared = Arc::new(Mutex::new(settings.clone()));
     let status = Arc::new(Mutex::new(Status::default()));
     let sens = Arc::new(Sensors::new());
+    sens.max_fps.store(settings.max_fps.clamp(1, 60), Ordering::Relaxed);
     let quit = Arc::new(AtomicBool::new(false));
 
-    // Performans altyapisi
-    let perf = Arc::new(PerfState::new());
-    let perf_dll_path = Arc::new(Mutex::new(settings.dll_path.clone()));
-    let epoch = sens.epoch;
-    spawn_perf_thread(perf.clone(), perf_dll_path.clone(), epoch);
-    spawn_apply_thread(perf.clone(), epoch);
-
     spawn_sensor_threads(sens.clone());
+    let overlay_thread = spawn_overlay_thread(sens.clone(), quit.clone());
+    let tray_thread = spawn_tray_thread(shared.clone(), sens.clone(), quit.clone());
 
     let eng = {
         let (a, b, c, d) = (shared.clone(), status.clone(), sens.clone(), quit.clone());
@@ -3154,12 +3361,10 @@ fn main() -> Result<(), eframe::Error> {
         settings,
         shared,
         status,
+        sens,
+        seen_tray_toggle: 0,
         t0: Instant::now(),
         saved_text: first_text,
-        tab: Tab::Led,
-        perf,
-        perf_dll_path,
-        epoch,
     };
 
     let res = eframe::run_native(
@@ -3173,5 +3378,161 @@ fn main() -> Result<(), eframe::Error> {
 
     quit.store(true, Ordering::Relaxed);
     let _ = eng.join();
+    let _ = overlay_thread.join();
+    let _ = tray_thread.join();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn solid_bgra(r: u8, g: u8, b: u8, w: usize, h: usize) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(w * h * 4);
+        for _ in 0..(w * h) {
+            buf.extend_from_slice(&[b, g, r, 255]);
+        }
+        buf
+    }
+
+    fn split_bgra(colors: &[(u8, u8, u8, usize)], h: usize) -> (Vec<u8>, usize) {
+        let w: usize = colors.iter().map(|c| c.3).sum();
+        let mut buf = Vec::with_capacity(w * h * 4);
+        for _ in 0..h {
+            for &(r, g, b, cnt) in colors {
+                for _ in 0..cnt {
+                    buf.extend_from_slice(&[b, g, r, 255]);
+                }
+            }
+        }
+        (buf, w)
+    }
+
+    #[test]
+    fn test_fps_to_ms_conversion() {
+        assert!((frame_interval_ms(30) - (1000.0 / 30.0)).abs() < 1e-6);
+        assert!((frame_interval_ms(24) - (1000.0 / 24.0)).abs() < 1e-6);
+        assert!((frame_interval_ms(60) - (1000.0 / 60.0)).abs() < 1e-6);
+        assert!((frame_interval_ms(0) - 1000.0).abs() < 1e-6);
+        assert!((frame_interval_ms(200) - (1000.0 / 60.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_defaults_and_persistence() {
+        let d = Settings::default();
+        assert_eq!(d.mode, Mode::Combine);
+        assert!(d.on);
+        assert!((d.brightness - 1.0).abs() < 1e-6);
+        assert!((d.speed - 0.7).abs() < 1e-6);
+        assert!(d.white);
+        assert!((d.music_gain - 12.0).abs() < 1e-6);
+        assert!((d.screen_strip - 6.0).abs() < 1e-6);
+        assert!((d.screen_vivid - 1.0).abs() < 1e-6);
+        assert!((d.key_idle - 15.0).abs() < 1e-6);
+        assert!(d.key_mono);
+        assert!(d.key_white);
+        assert!((d.key_hold - 2.0).abs() < 1e-6);
+        assert_eq!(d.cmb_base, Mode::Screen);
+        assert!(d.cmb_bg);
+        assert!(d.cmb_keys);
+        assert!(d.cmb_caps);
+        assert!((d.caps_strength - 100.0).abs() < 1e-6);
+        assert!(d.screen_adapt);
+        assert!(!d.screen_show_line);
+        assert!((d.screen_min - 1.0).abs() < 1e-6);
+        assert!((d.screen_gamma - 1.0).abs() < 1e-6);
+        assert_eq!(d.max_fps, 30);
+
+        let mut custom = d.clone();
+        custom.screen_min = 100.0;
+        custom.screen_strip = 75.0;
+        custom.screen_show_line = true;
+        custom.screen_gamma = 2.8;
+        custom.max_fps = 24;
+        custom.screen_adapt = false;
+        let round = Settings::from_text(&custom.to_text());
+        assert!(!round.screen_adapt);
+        assert!(round.screen_show_line);
+        assert!((round.screen_min - 100.0).abs() < 1e-6);
+        assert!((round.screen_strip - 75.0).abs() < 1e-6);
+        assert!((round.screen_gamma - 2.8).abs() < 1e-6);
+        assert_eq!(round.max_fps, 24);
+
+        let clamped = Settings::from_text("screen_min=150\nscreen_strip=200\nscreen_gamma=9\nmax_fps=0\n");
+        assert!((clamped.screen_min - 100.0).abs() < 1e-6);
+        assert!((clamped.screen_strip - 99.0).abs() < 1e-6);
+        assert!((clamped.screen_gamma - 3.5).abs() < 1e-6);
+        assert_eq!(clamped.max_fps, 1);
+    }
+
+    #[test]
+    fn test_dominant_color_mode_selection() {
+        // 70% kirmizi + 30% yesil -> camur kahverengi degil, SAF KIRMIZI secmeli!
+        let (buf, w) = split_bgra(&[(220, 0, 0, 112), (0, 220, 0, 48)], 3);
+        let res = analyze_screen_line(&buf, w, w * 4, 3, 1.4, true, 0.05, 2.2);
+        assert!(res.dom_rgb[0] > 200 && res.dom_rgb[1] < 20 && res.dom_rgb[2] < 20, "expected red, got {:?}", res.dom_rgb);
+
+        // Kirmizi 358 derece ve 2 derece sinirina bolunmus (%60) + %40 mavi -> kirmizi kazanmali!
+        let (buf2, w2) = split_bgra(&[(230, 0, 8, 48), (230, 8, 0, 48), (0, 40, 230, 64)], 3);
+        let res2 = analyze_screen_line(&buf2, w2, w2 * 4, 3, 1.4, true, 0.05, 2.2);
+        assert!(res2.dom_rgb[0] > 200 && res2.dom_rgb[2] < 30, "expected red across hue seam, got {:?}", res2.dom_rgb);
+
+        // %80 beyaz + %20 mavi -> beyaz kazanmali!
+        let (buf3, w3) = split_bgra(&[(250, 250, 250, 128), (0, 60, 240, 32)], 3);
+        let res3 = analyze_screen_line(&buf3, w3, w3 * 4, 3, 1.4, true, 0.05, 2.2);
+        assert!(res3.out_rgb[0] > 220.0 && res3.out_rgb[1] > 220.0 && res3.out_rgb[2] > 220.0, "expected white, got {:?}", res3.out_rgb);
+    }
+
+    #[test]
+    fn test_perceptual_adaptive_brightness_curve() {
+        let levels = [0u8, 40, 80, 128, 175, 215, 255];
+        let mut vs = Vec::new();
+        for &r in &levels {
+            let buf = solid_bgra(r, 0, 0, 160, 3);
+            let res = analyze_screen_line(&buf, 160, 160 * 4, 3, 1.4, true, 0.05, 2.2);
+            let (_, _, v) = rgb_to_hsv(res.out_rgb);
+            vs.push(v);
+        }
+        assert!((vs[0] - 0.05).abs() < 0.01, "black should be ~5%, got {}", vs[0]);
+        assert!(vs[2] < 0.16, "dark red (80) should be genuinely dim (<16%), got {}", vs[2]);
+        assert!(vs[3] > 0.20 && vs[3] < 0.32, "mid-dark red (128) should be ~26%, got {}", vs[3]);
+        assert!((vs[6] - 1.0).abs() < 0.01, "bright red (255) should be 100%, got {}", vs[6]);
+        for i in 0..(vs.len() - 1) {
+            assert!(vs[i] < vs[i + 1], "not strictly monotonic at {}: {:?}", i, vs);
+        }
+
+        // Tam parlak mavi de %100'e ulasabilmeli (Rec.709 mavi kisitlamasi olmamali!)
+        let blue_buf = solid_bgra(0, 0, 255, 160, 3);
+        let blue_res = analyze_screen_line(&blue_buf, 160, 160 * 4, 3, 1.4, true, 0.05, 2.2);
+        assert_eq!(blue_res.level_pct, 100);
+
+        // adapt = false -> koyu kirmizida tam parlaklik, saf siyahta 0
+        let fixed_dark = analyze_screen_line(&solid_bgra(80, 0, 0, 160, 3), 160, 160 * 4, 3, 1.4, false, 0.05, 2.2);
+        assert_eq!(fixed_dark.level_pct, 100);
+        let fixed_black = analyze_screen_line(&solid_bgra(0, 0, 0, 160, 3), 160, 160 * 4, 3, 1.4, false, 0.05, 2.2);
+        assert_eq!(fixed_black.level_pct, 0);
+    }
+
+    #[test]
+    fn test_combine_mode_uses_screen_adaptive_brightness() {
+        let mut s = Settings::default();
+        s.mode = Mode::Combine;
+        s.cmb_bg = true;
+        s.cmb_base = Mode::Screen;
+        s.cmb_keys = false;
+        s.cmb_caps = false;
+        s.screen_adapt = true;
+        s.screen_min = 5.0;
+
+        let mut i_dark = demo_inputs(0.0, &s);
+        i_dark.screen = analyze_screen_line(&solid_bgra(64, 0, 0, 160, 3), 160, 160 * 4, 3, s.screen_vivid, true, s.screen_min / 100.0, s.screen_gamma).out_rgb;
+        let mut i_bright = i_dark;
+        i_bright.screen = analyze_screen_line(&solid_bgra(255, 0, 0, 160, 3), 160, 160 * 4, 3, s.screen_vivid, true, s.screen_min / 100.0, s.screen_gamma).out_rgb;
+
+        let out_dark = render(&s, &i_dark, 0.0);
+        let out_bright = render(&s, &i_bright, 0.0);
+        let (_, _, vd) = rgb_to_hsv(out_dark);
+        let (_, _, vb) = rgb_to_hsv(out_bright);
+        assert!(vd < 0.30 && vb > 0.99, "Combine Screen dark={} bright={}", vd, vb);
+    }
 }
